@@ -1142,14 +1142,23 @@ build_managed_settings() {
       return 1
       ;;
   esac
-  # The lineage token the successor's hooks will be checked against. It is **read**, never drawn
-  # here: the one place that draws it is the layer that provisions the runtime directory (run at
-  # this watcher's own startup), so every generation of a lineage carries the same value and no
-  # second writer of the token exists. A lineage with no readable token cannot launch a session
-  # whose hooks would work, so this fails before the launch rather than handing over a marker
-  # that is going to fail loud in the successor.
+  # The proof the successor's hooks will be checked against: the path of this lineage's marker
+  # key file. The token is **read**, never drawn here: the one place that draws it is the layer
+  # that provisions the runtime directory (run at this watcher's own startup), so every generation
+  # of a lineage carries the same value and no second writer of the token exists. The key file
+  # goes through its one writer right here as well, so a lineage whose token predates the key
+  # file gets one before this launch -- and every later launch finds the same file, since it lives
+  # as long as the runtime directory.
+  # A lineage with no readable token or no key file cannot launch a session whose hooks would
+  # work, so this fails before the launch rather than handing over a marker that is going to fail
+  # loud in the successor.
   if ! rein_read_runtime_token "$RUNTIME_DIR"; then
-    printf -v MANAGED_SETTINGS_ERROR 'cannot read this lineage token (cannot put it in the managed marker): %s' \
+    printf -v MANAGED_SETTINGS_ERROR 'cannot read this lineage token (cannot put a proof in the managed marker): %s' \
+      "$REIN_RUNTIME_ERROR"
+    return 1
+  fi
+  if ! rein_ensure_marker_key "$RUNTIME_DIR"; then
+    printf -v MANAGED_SETTINGS_ERROR 'cannot place this lineage marker key file (cannot put a proof in the managed marker, and a successor without one would have its hooks refuse every event): %s' \
       "$REIN_RUNTIME_ERROR"
     return 1
   fi
@@ -1160,22 +1169,22 @@ build_managed_settings() {
       | .worktree = ((.worktree // {}) | .bgIsolation = "none")
       | .env = ((.env // {})
                 + {($k_managed): "1", ($k_cwd): $cwd, ($k_runtime): $runtime, ($k_file): $file,
-                   ($k_config): $config, ($k_records): $records, ($k_token): $token})
+                   ($k_config): $config, ($k_records): $records, ($k_proof): $proof})
     end'
   # Build the managed-marker names and values in one place (writing the same columns separately
   # per input shape would let an added key land on only some of them).
-  # The token rides along as one more `--arg`, exactly like the other values. It reaches the
+  # The proof path rides along as one more `--arg`, exactly like the other values. It reaches the
   # successor only through the launch settings file (0600), never through the launch command's
   # own arguments -- which is the property that matters, since that command line is what the
-  # settings value is deliberately kept out of.
+  # settings value is deliberately kept out of, and the path is itself the proof.
   jq_args=(
     --arg k_managed "$REIN_MANAGED_ENV_NAME" --arg k_cwd "$REIN_MANAGED_CWD_ENV_NAME"
     --arg k_runtime "$REIN_MANAGED_RUNTIME_ENV_NAME" --arg k_file "$REIN_MANAGED_SETTINGS_ENV_NAME"
     --arg k_config "$REIN_MANAGED_CONFIG_ENV_NAME" --arg k_records "$REIN_MANAGED_RECORDS_ENV_NAME"
-    --arg k_token "$REIN_MANAGED_TOKEN_ENV_NAME"
+    --arg k_proof "$REIN_MANAGED_PROOF_ENV_NAME"
     --arg cwd "$TARGET_CWD" --arg runtime "$RUNTIME_DIR" --arg file "$file"
     --arg config "$REIN_CONFIG_USER_FILE" --arg records "$RECORDS_DIR"
-    --arg token "$REIN_RUNTIME_TOKEN"
+    --arg proof "$REIN_MARKER_KEY_FILE"
   )
   trimmed="${CLAUDE_SETTINGS#"${CLAUDE_SETTINGS%%[![:space:]]*}"}"
   # Judge whether it is JSON only after skipping leading whitespace (the settings value is taken
@@ -1945,10 +1954,15 @@ launch_and_point() {
   if [ "$rc" -ne 0 ]; then
     # Say explicitly that the session **did** come up -- the launch was already confirmed one step
     # earlier, so a reason that read like a launch failure would send the investigation to the
-    # wrong place. What is left behind is exactly one thing: the marker never reached its
-    # SessionStart hook.
-    printf -v detail 'the successor came up, but the temporary launch settings were still there %s seconds later, so the managed marker never reached its SessionStart hook (that session would have kept running outside rein management, getting nothing at all from the hooks): %s' \
-      "$MANAGED_SETTINGS_DROP_SEC" "$MANAGED_SETTINGS_FILE"
+    # wrong place. What is left behind is exactly one thing: the SessionStart hook never confirmed
+    # the marker. **Why it did not is not something rein holds**: a hook that refuses a marker
+    # writes its reason only to stderr, which lands in that session's own hook output -- it cannot
+    # record it anywhere of the lineage's, because writing into the lineage the marker names before
+    # the marker is proven is exactly what a forged marker would use (see rein_verify_managed_marker).
+    # So the reason names both possibilities and the session to read, instead of asserting the one
+    # it cannot see (a refusal read as "the hook never ran" sent an investigation the wrong way).
+    printf -v detail 'the successor (%s) came up, but the temporary launch settings were still there %s seconds later, so its SessionStart hook never confirmed the managed marker -- either that hook did not run, or it ran and refused the marker, and a refusal names its reason only in the hook output of that session (that session would have kept running outside rein management, getting nothing at all from the hooks): %s' \
+      "$SUCCESSOR_ID" "$MANAGED_SETTINGS_DROP_SEC" "$MANAGED_SETTINGS_FILE"
     abandon_launched_successor "$generation" "$successor_name" "$since_ms" "$before" "$predecessor" "$SUCCESSOR_ID"
     # Nobody is left to delete it (the session that would have is being stepped down), and leaving
     # it would have the next `doctor` name it under a reason that no longer fits ("the session it

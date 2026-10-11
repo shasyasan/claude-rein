@@ -21,6 +21,18 @@ REIN_OWNER_BASENAME="owner"
 # says **that the namer could read the runtime directory**, which a project's own settings `env`
 # cannot do (see "A clone can supply the marker env" in docs/spec/hooks.md).
 REIN_TOKEN_BASENAME="token"
+# The marker key file: `marker-key.<nonce>`, holding the same value as the lineage token. The
+# managed marker carries this file's **path** rather than the token's value (see
+# REIN_MANAGED_PROOF_ENV_NAME), so the nonce in the name is what a marker's author must have read
+# out of the runtime directory. The nonce is kept in `marker-key.name` (a fixed name, like
+# `token`), so every side that provisions a lineage agrees on one key file without a lock: the
+# nonce file is a noclobber race whose loser reads the winner's value, the same shape as `token`.
+# Both names share the prefix, so cleanup counts them with one glob.
+REIN_MARKER_KEY_PREFIX="marker-key."
+REIN_MARKER_KEY_NAME_BASENAME="${REIN_MARKER_KEY_PREFIX}name"
+# 16 bytes of /dev/urandom: unguessable by a static settings file, and short of the token's own
+# width so the two can never be mistaken for each other by shape.
+REIN_MARKER_KEY_NONCE_HEX_LEN=32
 REIN_RECORDS_DIRNAME=".rein"
 # The default name of the handoff document (its location sits next to the records --
 # assembled only by rein_default_handoff_path).
@@ -185,12 +197,21 @@ REIN_MANAGED_SETTINGS_ENV_NAME="REIN_MANAGED_SETTINGS_FILE"
 # to the default location (`<cwd>/.rein/`), mixing the records of the two lineages.
 REIN_MANAGED_CONFIG_ENV_NAME="REIN_MANAGED_CONFIG_FILE"
 REIN_MANAGED_RECORDS_ENV_NAME="REIN_MANAGED_RECORDS_DIR"
-# The lineage token (REIN_TOKEN_BASENAME) travels with the marker too. Every other field of the
-# marker is a value that can be **reproduced from outside** -- a cwd, a location, a fixed `1` --
-# so a marker built entirely out of them proves only that someone knew the shape. This field is
-# the one that cannot be reproduced without reading inside the runtime directory, which is what
-# separates "a session rein launched" from "a settings file that names the same lineage."
-REIN_MANAGED_TOKEN_ENV_NAME="REIN_MANAGED_TOKEN"
+# The proof that the marker's author could read inside the runtime directory travels with the
+# marker too: the path of that lineage's marker key file (REIN_MARKER_KEY_PREFIX). Every other
+# field of the marker is a value that can be **reproduced from outside** -- a cwd, a location, a
+# fixed `1` -- so a marker built entirely out of them proves only that someone knew the shape.
+# The key file's name carries a nonce that cannot be learned without reading inside the runtime
+# directory, which is what separates "a session rein launched" from "a settings file that names
+# the same lineage."
+# **The marker carries a path, never the secret value itself.** Claude Code's
+# CLAUDE_CODE_SUBPROCESS_ENV_SCRUB removes variables that look like secrets from the environment
+# hooks and the statusline see -- by name and by value shape, under rules that are not published
+# and have widened between versions -- so a secret carried in an env value disappears before the
+# hook can compare it (observed on 2.1.296: a `_TOKEN` name was removed, while the same value
+# under a plain name and paths holding hex both arrived). The name is chosen so it ends in none of
+# `_TOKEN` / `_KEY` / `_SECRET` / `_PASSWORD`, and the value is a path.
+REIN_MANAGED_PROOF_ENV_NAME="REIN_MANAGED_PROOF_FILE"
 # **All** the managed-marker env names. Held as a list, separate from the individual
 # readers above, so that the side that must "drop every managed marker without exception" (the
 # selftest isolation, rein_st_isolation_env) doesn't have to spell the names out itself.
@@ -207,7 +228,7 @@ REIN_MANAGED_MARKER_ENVS=(
   "$REIN_MANAGED_SETTINGS_ENV_NAME"
   "$REIN_MANAGED_CONFIG_ENV_NAME"
   "$REIN_MANAGED_RECORDS_ENV_NAME"
-  "$REIN_MANAGED_TOKEN_ENV_NAME"
+  "$REIN_MANAGED_PROOF_ENV_NAME"
 )
 # The "locations a child must never touch" (newline-separated) passed to selftest child
 # processes. **A way to kill a child on the spot when isolation slipped, not to count the
@@ -260,6 +281,7 @@ REIN_ATOMIC_TEMP_INFIX=".rein-tmp."
 REIN_RUNTIME_ARTIFACT_NAMES=(
   "$REIN_OWNER_BASENAME"
   "$REIN_TOKEN_BASENAME"
+  "${REIN_MARKER_KEY_PREFIX}*"
   "$REIN_HEARTBEAT_BASENAME"
   "$REIN_MARKER_BASENAME"
   "$REIN_SNOOZE_BASENAME"
@@ -1083,17 +1105,192 @@ rein_read_runtime_token() {
 # same process.
 # 0=drawn (in REIN_RUNTIME_TOKEN) / 1=the draw produced nothing usable
 rein_new_runtime_token() {
-  local value
   REIN_RUNTIME_TOKEN=""
-  value="$(od -An -v -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \n')"
-  # A short or non-hex draw is refused rather than padded or retried: a token that is not the
+  rein_draw_hex "$((REIN_TOKEN_HEX_LEN / 2))" || return 1
+  REIN_RUNTIME_TOKEN="$REIN_DRAWN_HEX"
+  return 0
+}
+
+# Draws $1 bytes straight from /dev/urandom, rendered as lowercase hex. The one place a secret is
+# drawn, so the lineage token and the marker key's nonce can never differ in how strictly a draw
+# is checked.
+# 0=drawn (in REIN_DRAWN_HEX) / 1=the draw produced nothing usable
+REIN_DRAWN_HEX=""
+rein_draw_hex() {
+  local bytes="$1" value
+  REIN_DRAWN_HEX=""
+  value="$(od -An -v -tx1 -N"$bytes" /dev/urandom 2>/dev/null | tr -d ' \n')"
+  # A short or non-hex draw is refused rather than padded or retried: a value that is not the
   # full width is a weaker secret than the one this claims to place, and a silent weakening is
   # exactly the failure a fail-loud rule exists to prevent.
-  [ "${#value}" -eq "$REIN_TOKEN_HEX_LEN" ] || return 1
+  [ "${#value}" -eq "$((bytes * 2))" ] || return 1
   case "$value" in
     *[!0-9a-f]*) return 1 ;;
   esac
-  REIN_RUNTIME_TOKEN="$value"
+  REIN_DRAWN_HEX="$value"
+  return 0
+}
+
+# Reads a file that must be exactly one line, **using builtins only** (the marker check runs on
+# every managed hook event). A symlink is refused rather than followed: what it points at is not
+# a file this lineage placed.
+# 0=read (in REIN_ONE_LINE) / 1=a symlink / 2=absent or not a regular file / 3=unreadable, or not
+# exactly one line (REIN_ONE_LINE is emptied on every failure)
+REIN_ONE_LINE=""
+rein_read_one_line() {
+  local file="$1" extra="" lines=0
+  REIN_ONE_LINE=""
+  [ -L "$file" ] && return 1
+  [ -f "$file" ] || return 2
+  {
+    if IFS= read -r REIN_ONE_LINE || [ -n "$REIN_ONE_LINE" ]; then
+      lines=1
+    fi
+    if IFS= read -r extra || [ -n "$extra" ]; then
+      lines=2
+    fi
+  } 2>/dev/null <"$file"
+  if [ "$lines" -ne 1 ]; then
+    REIN_ONE_LINE=""
+    return 3
+  fi
+  return 0
+}
+
+# Whether $1 is a marker key's nonce: exactly REIN_MARKER_KEY_NONCE_HEX_LEN lowercase hex
+# characters. This is what keeps a marker from naming a file whose name can be guessed --
+# `token`, `owner`, or `marker-key.name` -- as its proof.
+rein_marker_key_nonce_ok() {
+  [ "${#1}" -eq "$REIN_MARKER_KEY_NONCE_HEX_LEN" ] || return 1
+  case "$1" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Places this lineage's marker key file if it has none, and leaves an existing one alone. **The
+# only writer of marker key files**: rein_ensure_runtime_token calls it whenever a lineage is
+# provisioned, and the watcher calls it right before a launch, so a lineage whose token predates
+# the key file gets one before any session is handed a marker naming it.
+# **The lifetime is the runtime directory's**, the same as the token's: the first session and every
+# successor carry the same path, and a session whose launch settings are already gone (its later
+# hooks and its statusline) keeps matching against the same file.
+# Requires REIN_RUNTIME_TOKEN to hold this directory's token (the caller has just read or placed
+# it). Both files are created exclusively under `umask 077` (0600, never through a symlink, never
+# over an existing file), and whatever landed is read back through full validation -- a file
+# that is not what rein places is **never overwritten** (it may be something the user put there);
+# it fails loud instead.
+# **The runtime directory is made private here too** (every group and other bit removed). The
+# nonce lives in the key file's name, and a name is readable by anyone who can list the
+# directory -- which, for a directory created under the default umask, is every other user on
+# this machine. Left listable, the key would protect less than `token` (0600) did when the marker
+# carried the token's value. Only bits are removed, never added: a directory its owner made
+# read-only stays read-only, so a location that cannot be written still fails where it did.
+# **Exactly one marker key file is accepted.** rein never places a second (the nonce file decides
+# which one every writer uses), so another `marker-key.*` entry is something rein did not put
+# there, and choosing between them silently would hand out a proof nobody can account for. Its
+# name is never printed (it may be a working proof): the reason names the directory, and which
+# file to keep is the one `marker-key.name` names.
+# 0=in place (path in REIN_MARKER_KEY_FILE) / 1=cannot place one (reason in REIN_RUNTIME_ERROR)
+REIN_MARKER_KEY_FILE=""
+rein_ensure_marker_key() {
+  local dir="$1" token="$REIN_RUNTIME_TOKEN" name_file="$1/$REIN_MARKER_KEY_NAME_BASENAME"
+  local nonce key entry others=0 rc
+  REIN_MARKER_KEY_FILE=""
+  REIN_RUNTIME_ERROR=""
+  if [ -z "$token" ]; then
+    printf -v REIN_RUNTIME_ERROR 'cannot place a marker key file without this lineage token in hand: %s' "$dir"
+    return 1
+  fi
+  if ! chmod go-rwx "$dir" 2>/dev/null; then
+    printf -v REIN_RUNTIME_ERROR 'cannot make the runtime directory private (remove its group and other permissions), and the marker key file name is a secret anyone who can list it would learn: %s' "$dir"
+    return 1
+  fi
+  if [ ! -e "$name_file" ] && [ ! -L "$name_file" ]; then
+    if ! rein_draw_hex "$((REIN_MARKER_KEY_NONCE_HEX_LEN / 2))"; then
+      printf -v REIN_RUNTIME_ERROR 'cannot draw a marker key nonce (od and tr did not turn %s bytes of /dev/urandom into %s hex characters -- check that both commands work): %s' \
+        "$((REIN_MARKER_KEY_NONCE_HEX_LEN / 2))" "$REIN_MARKER_KEY_NONCE_HEX_LEN" "$name_file"
+      return 1
+    fi
+    (
+      umask 077
+      set -o noclobber
+      printf '%s\n' "$REIN_DRAWN_HEX" >"$name_file"
+    ) 2>/dev/null
+  fi
+  # The write's own success is not consulted -- on a race the loser takes the winner's nonce.
+  rein_read_one_line "$name_file"
+  rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      printf -v REIN_RUNTIME_ERROR 'the marker key nonce file is a symlink (its content cannot be trusted as this lineage nonce): %s' "$name_file"
+      return 1
+      ;;
+    2)
+      printf -v REIN_RUNTIME_ERROR 'cannot write the marker key nonce file: %s' "$name_file"
+      return 1
+      ;;
+    *)
+      printf -v REIN_RUNTIME_ERROR 'the marker key nonce file is not a single readable line: %s' "$name_file"
+      return 1
+      ;;
+  esac
+  nonce="$REIN_ONE_LINE"
+  if ! rein_marker_key_nonce_ok "$nonce"; then
+    printf -v REIN_RUNTIME_ERROR 'the marker key nonce file does not hold %s lowercase hex characters: %s' \
+      "$REIN_MARKER_KEY_NONCE_HEX_LEN" "$name_file"
+    return 1
+  fi
+  key="$dir/${REIN_MARKER_KEY_PREFIX}${nonce}"
+  if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+    (
+      umask 077
+      set -o noclobber
+      printf '%s\n' "$token" >"$key"
+    ) 2>/dev/null
+  fi
+  # The key file's own name is the secret, so every reason below names the directory and the
+  # nonce file, never the key file's path.
+  rein_read_one_line "$key"
+  rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      printf -v REIN_RUNTIME_ERROR 'the marker key file that %s names is a symlink (its content cannot be trusted as this lineage token): %s' \
+        "$REIN_MARKER_KEY_NAME_BASENAME" "$dir"
+      return 1
+      ;;
+    2)
+      printf -v REIN_RUNTIME_ERROR 'cannot write the marker key file that %s names: %s' \
+        "$REIN_MARKER_KEY_NAME_BASENAME" "$dir"
+      return 1
+      ;;
+    *)
+      printf -v REIN_RUNTIME_ERROR 'the marker key file that %s names is not a single readable line: %s' \
+        "$REIN_MARKER_KEY_NAME_BASENAME" "$dir"
+      return 1
+      ;;
+  esac
+  if [ "$REIN_ONE_LINE" != "$token" ]; then
+    REIN_ONE_LINE=""
+    printf -v REIN_RUNTIME_ERROR 'the marker key file that %s names does not hold this lineage token: %s' \
+      "$REIN_MARKER_KEY_NAME_BASENAME" "$dir"
+    return 1
+  fi
+  REIN_ONE_LINE=""
+  for entry in "$dir/$REIN_MARKER_KEY_PREFIX"*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ "$entry" = "$key" ] && continue
+    [ "$entry" = "$name_file" ] && continue
+    others=$((others + 1))
+  done
+  if [ "$others" -ne 0 ]; then
+    printf -v REIN_RUNTIME_ERROR 'the runtime directory holds more than one marker key file (extra %s* entries: %s), and rein never places more than one -- remove every %s* entry except %s and the file it names: %s' \
+      "$REIN_MARKER_KEY_PREFIX" "$others" "$REIN_MARKER_KEY_PREFIX" "$REIN_MARKER_KEY_NAME_BASENAME" "$dir"
+    return 1
+  fi
+  REIN_MARKER_KEY_FILE="$key"
   return 0
 }
 
@@ -1107,11 +1304,16 @@ rein_new_runtime_token() {
 # race the loser takes the winner's value rather than its own.
 # A file that exists but is not a token's shape is **never overwritten** (it may be something
 # the user put there); it fails loud instead.
-# 0=a token is in place (in REIN_RUNTIME_TOKEN) / 1=cannot place one (reason in REIN_RUNTIME_ERROR)
+# The marker key file is placed **on the same occasion** (rein_ensure_marker_key), including for a
+# lineage whose token is already there, so every side that can stand a lineage up leaves one a
+# launch can name.
+# 0=a token and the marker key file are in place (in REIN_RUNTIME_TOKEN / REIN_MARKER_KEY_FILE) /
+# 1=cannot place one (reason in REIN_RUNTIME_ERROR)
 rein_ensure_runtime_token() {
   local dir="$1" token_file="$1/$REIN_TOKEN_BASENAME"
   if rein_read_runtime_token "$dir"; then
-    return 0
+    rein_ensure_marker_key "$dir"
+    return
   fi
   if [ -e "$token_file" ] || [ -L "$token_file" ]; then
     return 1
@@ -1129,7 +1331,7 @@ rein_ensure_runtime_token() {
   # The write's own success is not consulted -- "wrote it but someone else's value is what is
   # there" and "lost the race but a valid token is there anyway" are both judged from what landed.
   rein_read_runtime_token "$dir" || return 1
-  return 0
+  rein_ensure_marker_key "$dir"
 }
 
 # Prepares a runtime directory, has it self-declare its owner (cwd), and places its lineage
@@ -1186,7 +1388,7 @@ REIN_MANAGED_MARKER_RUNTIME_DIR=""
 REIN_MANAGED_MARKER_RECORDS_DIR=""
 REIN_MANAGED_MARKER_CONFIG_FILE=""
 # Why a marker that was present did not verify. This reaches stderr (and, for the hook, the
-# health record), so it never carries either side of the token comparison.
+# health record), so it never carries the carried proof path or either file's content.
 REIN_MANAGED_MARKER_ERROR=""
 
 # Rejects the marker: records the reason and drops every value, so nothing downstream can use a
@@ -1210,8 +1412,8 @@ rein_managed_marker_reject() {
 # background service, so environment variables set at launch time never reach them (observed).
 # **The marker carries the entire lineage context** (cwd and the runtime directory, plus the
 # user-scope config and records location, neither of which can be derived from cwd alone) **and
-# that lineage's token** -- the one field of it that cannot be reproduced without reading inside
-# the runtime directory.
+# the path of that lineage's marker key file** -- the one field of it that cannot be reproduced
+# without reading inside the runtime directory.
 # These are deliberately never re-derived from the process's leftover environment variables
 # (REIN_CONFIG_FILE, REIN_RECORDS_ROOT) -- for the same reason, they never reach that session.
 # Falling back would mean a reader for a lineage rooted elsewhere (via --root) reads the default
@@ -1231,7 +1433,7 @@ rein_managed_marker_reject() {
 # launched and not a failure** (the reason stays empty; every caller has a reader that runs in
 # sessions rein did not launch, so this verdict is the normal one out in the world)
 rein_verify_managed_marker() {
-  local owner_rc cwd_real runtime_real
+  local owner_rc cwd_real runtime_real proof proof_dir proof_name proof_nonce proof_rc proof_tail
   REIN_MANAGED_MARKER_ERROR=""
   REIN_MANAGED_MARKER_CWD=""
   REIN_MANAGED_MARKER_RUNTIME_DIR=""
@@ -1360,31 +1562,95 @@ rein_verify_managed_marker() {
     rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_RUNTIME_ENV_NAME} names a runtime directory with no owner file, so nothing confirms it belongs to this lineage: ${REIN_MANAGED_MARKER_RUNTIME_DIR}/${REIN_OWNER_BASENAME}"
     return 1
   fi
-  # **The marker also has to carry that lineage's own token.** Everything checked above is a
-  # value that can be reproduced from outside: a cwd, the locations derived from it, and an
-  # owner file whose one line is that same cwd. A settings `env` shipped inside a repository can
-  # name all of them, so none of them separates "rein launched this window" from "a settings
-  # file said so." The token is the one field that cannot be written without reading inside the
-  # runtime directory -- and the runtime directory of a lineage the user's own `rein up`
-  # created sits under the user's own state area (0600), which is outside the clone and outside
-  # what a settings file can reach. So a marker naming a real lineage now fails here unless it
-  # came from the launch that read that lineage's token.
+  # **The marker also has to prove its author read inside that lineage's runtime directory.**
+  # Everything checked above is a value that can be reproduced from outside: a cwd, the locations
+  # derived from it, and an owner file whose one line is that same cwd. A settings `env` shipped
+  # inside a repository can name all of them, so none of them separates "rein launched this
+  # window" from "a settings file said so." The proof is the path of the lineage's marker key
+  # file, whose name carries a nonce drawn from /dev/urandom and kept inside the runtime directory
+  # (private to this user) -- a static settings file written before the clone ever reached this
+  # machine cannot name it. So a marker naming a real lineage fails here unless it came from the
+  # launch that read that lineage's runtime directory.
+  # **The marker carries the path, not the token's value**: the session's own environment
+  # scrubbing removes secret-looking values before a hook can read them (see
+  # REIN_MANAGED_PROOF_ENV_NAME), while a path arrives intact.
+  # Three things must all hold, and each refusal names its own reason:
+  #   - the file sits **directly** in the runtime directory, compared after resolving to the
+  #     physical path (a copy elsewhere -- in the clone's tree, or another lineage's key -- proves
+  #     nothing about this lineage);
+  #   - its name has the marker key's shape, `marker-key.<nonce>` (so `token`, `owner`, and
+  #     `marker-key.name` -- names anyone can guess -- are refused even though `token` holds the
+  #     very value being matched);
+  #   - it is a regular one-line file holding this lineage's token (never followed through a
+  #     symlink).
   # **This check sits after the owner check on purpose**: the two forgeries stay separately
   # measurable (a marker naming an unclaimed directory still fails on the owner file, naming
-  # the missing owner as the reason, rather than being absorbed into a token mismatch).
-  # Absent, empty, and mismatched are one single outcome, fail-loud. A "neither side has one,
-  # so let it through" path would hand the whole bypass back to anyone naming a runtime
-  # directory that has no token.
+  # the missing owner as the reason, rather than being absorbed into a proof mismatch).
+  # Absent, empty, and mismatched are all fail-loud. A "neither side has one, so let it through"
+  # path would hand the whole bypass back to anyone naming a runtime directory that has no token.
   if ! rein_read_runtime_token "$REIN_MANAGED_MARKER_RUNTIME_DIR"; then
     rein_managed_marker_reject "$REIN_RUNTIME_ERROR"
     return 1
   fi
-  # Neither value goes into the reason: the marker's side is attacker-chosen text, and the
-  # file's side is the secret itself -- and this reason reaches stderr and the health record.
-  if [ -z "${REIN_MANAGED_TOKEN:-}" ] || [ "${REIN_MANAGED_TOKEN:-}" != "$REIN_RUNTIME_TOKEN" ]; then
-    rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_TOKEN_ENV_NAME} does not match this lineage's token, so the marker did not come from a session rein launched: ${REIN_MANAGED_MARKER_RUNTIME_DIR}/${REIN_TOKEN_BASENAME}"
+  # Neither the carried path nor either file's content goes into a reason: the path is itself the
+  # proof (a real one printed to stderr and the health record would hand it to whoever reads them),
+  # a forged one is attacker-chosen text, and the token is the secret. Every reason names the
+  # runtime directory instead.
+  proof="${REIN_MANAGED_PROOF_FILE:-}"
+  proof_tail="so the marker did not come from a session rein launched: ${REIN_MANAGED_MARKER_RUNTIME_DIR}"
+  case "$proof" in
+    /*/*) ;;
+    *)
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} is not an absolute path to a file in this lineage's runtime directory, ${proof_tail}"
+      return 1
+      ;;
+  esac
+  proof_dir="${proof%/*}"
+  proof_name="${proof##*/}"
+  # The writer spells the path as the runtime directory the marker names plus the file name, so
+  # in a real launch the two texts are equal and name the same physical directory without a
+  # resolution fork. Any other spelling is resolved before it is compared.
+  if [ "$proof_dir" != "$REIN_MANAGED_MARKER_RUNTIME_DIR" ]; then
+    if ! rein_physical_dir "$proof_dir"; then
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} names a directory that cannot be resolved to a physical path, ${proof_tail}"
+      return 1
+    fi
+    if [ "$REIN_PHYSICAL_DIR" != "$runtime_real" ]; then
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} does not sit directly in this lineage's runtime directory, ${proof_tail}"
+      return 1
+    fi
+  fi
+  case "$proof_name" in
+    "$REIN_MARKER_KEY_PREFIX"*) proof_nonce="${proof_name#"$REIN_MARKER_KEY_PREFIX"}" ;;
+    *) proof_nonce="" ;;
+  esac
+  if ! rein_marker_key_nonce_ok "$proof_nonce"; then
+    rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} does not name a marker key file (${REIN_MARKER_KEY_PREFIX}<${REIN_MARKER_KEY_NONCE_HEX_LEN} hex characters>), ${proof_tail}"
     return 1
   fi
+  rein_read_one_line "$proof"
+  proof_rc=$?
+  case "$proof_rc" in
+    0) ;;
+    1)
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} names a symlink, ${proof_tail}"
+      return 1
+      ;;
+    2)
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} names no regular file, ${proof_tail}"
+      return 1
+      ;;
+    *)
+      rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} names a file that is not a single readable line, ${proof_tail}"
+      return 1
+      ;;
+  esac
+  if [ "$REIN_ONE_LINE" != "$REIN_RUNTIME_TOKEN" ]; then
+    REIN_ONE_LINE=""
+    rein_managed_marker_reject "the managed marker's ${REIN_MANAGED_PROOF_ENV_NAME} names a file that does not hold this lineage's token, ${proof_tail}"
+    return 1
+  fi
+  REIN_ONE_LINE=""
   return 0
 }
 

@@ -390,7 +390,7 @@ statusline_main() {
 selftest() {
   local pass=0 fail=0 tmp proj state content lines pct bad_pct good_pct sid nr_proj
   local nr_home nr_roots nr_default_proj
-  local mk_proj mk_state mk_runtime mk_token mk_forged_token
+  local mk_proj mk_state mk_runtime mk_key mk_forged_key
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/rein-statusline-selftest.XXXXXX")" || {
     printf '%s: selftest 0 pass / 1 fail\n' "$SCRIPT_NAME"
     return 1
@@ -974,14 +974,15 @@ selftest() {
   # The lineage token goes through the shared provisioning function, never written here by
   # hand -- the fixture has to hold **whatever that function actually places**.
   if rein_ensure_runtime_token "$mk_runtime"; then
-    mk_token="$REIN_RUNTIME_TOKEN"
+    mk_key="$REIN_MARKER_KEY_FILE"
   else
-    mk_token=""
+    mk_key=""
     st_fail "can place a lineage token in the check's own fixture" "$REIN_RUNTIME_ERROR"
   fi
-  # A well-formed token that simply is not this lineage's (the shape passes, the value does
-  # not) -- the forgery an attacker who knows the marker's shape can actually build.
-  mk_forged_token="0000000000000000000000000000000000000000000000000000000000000000"
+  # The lineage token file itself, named as the proof: it holds the very value being matched, but
+  # its name is one anyone can guess -- the forgery an attacker who knows the marker's shape can
+  # actually build.
+  mk_forged_key="$mk_runtime/$REIN_TOKEN_BASENAME"
   printf 'usage_state_dir=%s\n' "$tmp/usage-marker" >"$tmp/marker-config"
 
   # A marker that verifies: the record goes to the location the **lineage's own** config names.
@@ -991,7 +992,7 @@ selftest() {
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$mk_runtime"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$mk_proj/$REIN_RECORDS_DIRNAME"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/marker-config"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$mk_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$mk_key"
   )
   st_run "$(printf '{"session_id":"sess-marker-ok","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$mk_proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
@@ -1035,8 +1036,7 @@ selftest() {
     *) st_ok ;;
   esac
 
-  # A marker that is present but does not verify (a well-formed token that is not this
-  # lineage's). The marker is **not used**: the default resolution stands, the reason is said
+  # A marker that is present but does not verify (its proof names the lineage token file). The marker is **not used**: the default resolution stands, the reason is said
   # out loud, and the user's own turn is not broken.
   ST_EXTRA_ENV=(
     "${REIN_MANAGED_ENV_NAME}=1"
@@ -1044,7 +1044,7 @@ selftest() {
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$mk_runtime"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$mk_proj/$REIN_RECORDS_DIRNAME"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/marker-config"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$mk_forged_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$mk_forged_key"
   )
   st_run "$(printf '{"session_id":"sess-marker-bad","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$mk_proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
@@ -1066,7 +1066,7 @@ selftest() {
   # rejection apart from another, and falling back in silence is the outcome this case exists
   # to rule out.
   case "$ST_OUT" in
-    *"the managed marker is not used for this record"*"$REIN_MANAGED_TOKEN_ENV_NAME"*) st_ok ;;
+    *"the managed marker is not used for this record"*"$REIN_MANAGED_PROOF_ENV_NAME does not name a marker key file"*) st_ok ;;
     *) st_fail "an unverified marker says why it was not used" "$ST_OUT" ;;
   esac
   # The display contract still holds on this path (the status bar is never dragged down by

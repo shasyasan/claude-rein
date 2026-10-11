@@ -2286,7 +2286,7 @@ selftest() {
   local sess_start_bin sess_start_path_bare
   local handover_ready handover_cancel mark_mtime wait_latch
   local notify_prompt notify_payload
-  local runtime_token plain_token runtime2_token runtime3_token
+  local runtime_token runtime_key plain_key runtime2_key runtime3_key
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/rein-hook-selftest.XXXXXX")" || {
     printf '%s: selftest 0 pass / 1 fail\n' "$SCRIPT_NAME"
@@ -2319,6 +2319,7 @@ selftest() {
     return 1
   fi
   runtime_token="$REIN_RUNTIME_TOKEN"
+  runtime_key="$REIN_MARKER_KEY_FILE"
   records="$proj/$REIN_RECORDS_DIRNAME"
   hook_state="$runtime/$REIN_HOOK_STATE_DIRNAME"
   health="$hook_state/$REIN_HOOK_HEALTH_DIRNAME"
@@ -2399,14 +2400,18 @@ EOF
   # The env for a fully managed-marker session is assembled in one place (so that when a new
   # field is added, it's never left stale in just some of the hand-written cases). Only the
   # cases specifically measuring a missing or mismatched field are written out individually.
-  ST_ENV_MANAGED=("${ST_ENV_BASE[@]}"
+  # The marker's own entries are kept apart from the isolation base, so a case can transform just
+  # them (the scrub simulation below drops entries by name, which must never reach the base's
+  # `-u <name>` pairs).
+  ST_MARKER_ENTRIES=(
     "${REIN_MANAGED_ENV_NAME}=1"
     "${REIN_MANAGED_CWD_ENV_NAME}=$proj"
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$runtime"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$records"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$runtime_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$runtime_key"
   )
+  ST_ENV_MANAGED=("${ST_ENV_BASE[@]}" "${ST_MARKER_ENTRIES[@]}")
   ST_ENV=("${ST_ENV_MANAGED[@]}")
 
   # Entry point: the calling convention.
@@ -2866,27 +2871,90 @@ EOF
   # start failing on the token and the owner rule would go untested while still looking green.
   # This pins the reason it actually failed on: the owner file, naming no token env at all.
   case "$ST_ERR" in
-    *"$REIN_MANAGED_TOKEN_ENV_NAME"*)
-      st_fail "the missing-owner refusal is not absorbed into the token check" \
-        "the reason named the token env instead of the owner file: ${ST_ERR}"
+    *"$REIN_MANAGED_PROOF_ENV_NAME"*)
+      st_fail "the missing-owner refusal is not absorbed into the proof check" \
+        "the reason named the proof env instead of the owner file: ${ST_ERR}"
       ;;
     *) st_ok ;;
   esac
-  # **A marker naming a real lineage, with the owner file matching, and no token.** This is the
-  # forgery the owner rule alone cannot stop: `owner` holds nothing but the cwd, which the
+  # **A marker naming a real lineage, with the owner file matching, and no valid proof.** This is
+  # the forgery the owner rule alone cannot stop: `owner` holds nothing but the cwd, which the
   # marker states anyway, so a settings `env` that names an existing lineage passes every check
-  # above. What it cannot state is the lineage's token -- that value is drawn from
-  # /dev/urandom when the lineage is provisioned and kept 0600 inside the runtime directory,
-  # which a project's own settings file can neither read nor write.
-  # All three shapes a marker without the real value can take are refused: the field absent,
-  # the field empty, and the field holding a well-formed value that is simply not this
-  # lineage's. Empty is written out separately because "unset" and "set to nothing" reach the
-  # code as the same expansion only if the check is written to treat them alike -- and a check
-  # that let empty through would be satisfied by every marker that just omits the field.
-  local forged_token forged
-  forged_token="0000000000000000000000000000000000000000000000000000000000000000"
+  # above. What it cannot state is the path of the lineage's marker key file -- its name carries a
+  # nonce drawn from /dev/urandom when the lineage is provisioned and kept inside the runtime
+  # directory, which a project's own settings file can neither read nor write.
+  # Every shape a marker without the real path can take is refused, each for its own reason (the
+  # reason is pinned per shape, so a rule that stopped reaching one shape cannot hide behind a
+  # neighbouring rule that still exits 1):
+  #   absent / empty / relative -- no absolute path at all (empty is written out separately, since
+  #     a check that let empty through would be satisfied by every marker that omits the value);
+  #   unresolvable -- a directory that does not exist;
+  #   elsewhere -- a byte-for-byte copy of the real key outside the runtime directory (the clone's
+  #     tree can carry files, so content alone proves nothing about where they came from);
+  #   neighbour -- another lineage's own, genuine key file;
+  #   guessed -- the key's shape with a nonce nobody drew;
+  #   token-file / name-file -- files whose names anyone can guess, one of them holding the very
+  #     value being matched;
+  #   symlink -- a key-shaped name in the runtime directory that points at the real key;
+  #   wrong-content -- a key-shaped regular file in the runtime directory holding another value.
+  local forged forged_proof forged_reason runtime_nonce forged_nonce neighbour_proj neighbour_runtime
+  local neighbour_key
+  runtime_nonce="${runtime_key##*/"$REIN_MARKER_KEY_PREFIX"}"
+  forged_nonce="00000000000000000000000000000000"
+  mkdir -p "$tmp/forge-elsewhere"
+  cp -p "$runtime_key" "$tmp/forge-elsewhere/${runtime_key##*/}"
+  neighbour_proj="$tmp/neighbour-proj"
+  neighbour_runtime="$tmp/neighbour-state/rein/neighbour-runtime"
+  mkdir -p "$neighbour_proj" "$neighbour_runtime"
+  printf '%s\n' "$neighbour_proj" >"$neighbour_runtime/$REIN_OWNER_BASENAME"
+  rein_ensure_runtime_token "$neighbour_runtime" ||
+    st_fail "the neighbour lineage fixture can hold a marker key file" "$REIN_RUNTIME_ERROR"
+  neighbour_key="$REIN_MARKER_KEY_FILE"
   rein_st_write_usage "$usage" sess-forged-token 12
-  for forged in absent empty other; do
+  for forged in absent empty relative unresolvable elsewhere neighbour guessed token-file name-file \
+    symlink wrong-content; do
+    forged_proof=""
+    case "$forged" in
+      absent | empty) forged_reason="is not an absolute path to a file" ;;
+      relative)
+        forged_proof="${runtime_key##*/}"
+        forged_reason="is not an absolute path to a file"
+        ;;
+      unresolvable)
+        forged_proof="$tmp/no-such-dir/${runtime_key##*/}"
+        forged_reason="names a directory that cannot be resolved to a physical path"
+        ;;
+      elsewhere)
+        forged_proof="$tmp/forge-elsewhere/${runtime_key##*/}"
+        forged_reason="does not sit directly in this lineage's runtime directory"
+        ;;
+      neighbour)
+        forged_proof="$neighbour_key"
+        forged_reason="does not sit directly in this lineage's runtime directory"
+        ;;
+      guessed)
+        forged_proof="$runtime/${REIN_MARKER_KEY_PREFIX}${forged_nonce}"
+        forged_reason="names no regular file"
+        ;;
+      token-file)
+        forged_proof="$runtime/$REIN_TOKEN_BASENAME"
+        forged_reason="does not name a marker key file"
+        ;;
+      name-file)
+        forged_proof="$runtime/$REIN_MARKER_KEY_NAME_BASENAME"
+        forged_reason="does not name a marker key file"
+        ;;
+      symlink)
+        forged_proof="$runtime/${REIN_MARKER_KEY_PREFIX}${forged_nonce}"
+        ln -s "$runtime_key" "$forged_proof"
+        forged_reason="names a symlink"
+        ;;
+      wrong-content)
+        forged_proof="$runtime/${REIN_MARKER_KEY_PREFIX}${forged_nonce}"
+        printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000" >"$forged_proof"
+        forged_reason="names a file that does not hold this lineage's token"
+        ;;
+    esac
     ST_ENV=("${ST_ENV_BASE[@]}"
       "${REIN_MANAGED_ENV_NAME}=1"
       "${REIN_MANAGED_CWD_ENV_NAME}=$proj"
@@ -2895,38 +2963,71 @@ EOF
       "${REIN_MANAGED_RECORDS_ENV_NAME}=$records"
     )
     case "$forged" in
-      empty) ST_ENV+=("${REIN_MANAGED_TOKEN_ENV_NAME}=") ;;
-      other) ST_ENV+=("${REIN_MANAGED_TOKEN_ENV_NAME}=$forged_token") ;;
+      absent) ;;
+      *) ST_ENV+=("${REIN_MANAGED_PROOF_ENV_NAME}=$forged_proof") ;;
     esac
     log_before="$(st_log_lines "$hook_log")"
     st_hook post-tool-batch "$(rein_st_hook_payload sess-forged-token "$proj" "$transcripts/sess-a.jsonl")"
-    if st_expect_status "rejects a marker whose token is ${forged}" 1; then
-      st_expect_err_contains "the reason for a ${forged} token names the token env" \
-        "$REIN_MANAGED_TOKEN_ENV_NAME"
+    if st_expect_status "rejects a marker whose proof is ${forged}" 1; then
+      st_expect_err_contains "the reason for a ${forged} proof names the proof env and why" \
+        "${REIN_MANAGED_PROOF_ENV_NAME} ${forged_reason}"
     fi
-    # The value itself never reaches stderr. The reason lands in the session's own output and in
-    # the health record, so printing it would publish the secret to the very side being refused.
+    # Neither the token nor the real key's nonce ever reaches stderr. The reason lands in the
+    # session's own output and in the health record, and the key's path is the proof itself.
     case "$ST_ERR" in
-      *"$runtime_token"*)
-        st_fail "the refusal for a ${forged} token never prints the token itself" "$ST_ERR"
+      *"$runtime_token"* | *"$runtime_nonce"*)
+        st_fail "the refusal for a ${forged} proof never prints the token or the real key's name" "$ST_ERR"
         ;;
       *) st_ok ;;
     esac
     # Nothing reaches the session and nothing is recorded -- measured at the three separate
     # places the same way the owner case above is (stdout, the lineage's own runtime state, and
     # the lineage's records).
-    st_expect_true "injects nothing for a ${forged} token" test -z "$ST_OUT"
-    st_expect_true "places no advisory marker for a ${forged} token" \
+    st_expect_true "injects nothing for a ${forged} proof" test -z "$ST_OUT"
+    st_expect_true "places no advisory marker for a ${forged} proof" \
       test ! -e "$hook_state/sess-forged-token.notice"
-    st_expect_true "appends no record for a ${forged} token" \
+    st_expect_true "appends no record for a ${forged} proof" \
       test "$(st_log_lines "$hook_log")" -eq "$log_before"
+    case "$forged" in
+      symlink | wrong-content) rm -f "$forged_proof" ;;
+    esac
   done
-  # The counterpart, on exactly the same session and usage record: with the real token in place
+  # **The scrub's own rule cannot take the proof away.** A session started with
+  # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 hands hooks an environment with secret-looking variables
+  # removed (observed: a `_TOKEN` name was removed; the documented rule also judges by name and
+  # value shape and has widened between versions). This plays that out on the marker as written:
+  # every entry whose name carries TOKEN, KEY, SECRET, or PASSWORD anywhere is dropped -- wider than
+  # the suffixes observed -- and the very same call still has to fire. Carrying the token's value
+  # under a name like that is exactly what turns this red.
+  # Measured from a clean slate, so a forged case that wrongly fired above (leaving its notice
+  # and cooldown behind) can never be what turns this one red or green.
+  local scrub_entry
+  rm -f "$hook_state"/sess-forged-token.*
+  ST_ENV=("${ST_ENV_BASE[@]}")
+  for scrub_entry in "${ST_MARKER_ENTRIES[@]}"; do
+    case "${scrub_entry%%=*}" in
+      *TOKEN* | *KEY* | *SECRET* | *PASSWORD*) continue ;;
+    esac
+    ST_ENV+=("$scrub_entry")
+  done
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-forged-token "$proj" "$transcripts/sess-a.jsonl")"
+  st_expect_contains "the marker still verifies after a secret-name scrub of its env" "10%"
+  rm -f "$hook_state"/sess-forged-token.*
+  # **A proof spelled through a symlinked directory still verifies**: the comparison is on the
+  # physical directory, so a different spelling of the same runtime directory is the same proof
+  # (the counterpart to `elsewhere` and `neighbour`, which a text comparison would also refuse).
+  ln -s "$runtime" "$tmp/runtime-link"
+  ST_ENV=("${ST_ENV_BASE[@]}" "${ST_MARKER_ENTRIES[@]}"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$tmp/runtime-link/${runtime_key##*/}")
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-forged-token "$proj" "$transcripts/sess-a.jsonl")"
+  st_expect_contains "a proof spelled through a symlinked runtime directory still verifies" "10%"
+  rm -f "$hook_state"/sess-forged-token.*
+  # The counterpart, on exactly the same session and usage record: with the real proof in place
   # the very same call fires. Without this, "always reject" would pass every case above.
   ST_ENV=("${ST_ENV_MANAGED[@]}")
   st_hook post-tool-batch "$(rein_st_hook_payload sess-forged-token "$proj" "$transcripts/sess-a.jsonl")"
-  st_expect_contains "the same call fires once the marker carries the real token" "10%"
-  st_expect_true "the notice marker lands in the lineage the real token names" \
+  st_expect_contains "the same call fires once the marker carries the real proof" "10%"
+  st_expect_true "the notice marker lands in the lineage the real proof names" \
     test -f "$hook_state/sess-forged-token.notice"
   rm -f "$hook_state"/sess-forged-token.*
   # The counterpart (measuring both sides): a marker whose runtime directory **does** carry a
@@ -2951,7 +3052,7 @@ EOF
   # The fixture is a self-contained lineage of its own (its own cwd, records, and state area), so
   # the writes a broken implementation would make land where this section can measure them and
   # nowhere near the main fixture's.
-  local in_tree_proj in_tree_records in_tree_runtime in_tree_token sibling_runtime sibling_token
+  local in_tree_proj in_tree_records in_tree_runtime in_tree_key sibling_runtime sibling_key
   in_tree_proj="$tmp/in-tree/proj"
   mkdir -p "$in_tree_proj/$REIN_RECORDS_DIRNAME"
   in_tree_proj="$(cd "$in_tree_proj" && pwd -P)"
@@ -2964,7 +3065,7 @@ EOF
   # shape the reader would reject anyway.
   rein_ensure_runtime_token "$in_tree_runtime" ||
     st_fail "the in-tree runtime fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
-  in_tree_token="$REIN_RUNTIME_TOKEN"
+  in_tree_key="$REIN_MARKER_KEY_FILE"
   rein_st_write_usage "$usage" sess-in-tree 12
   ST_ENV=("${ST_ENV_BASE[@]}"
     "REIN_USAGE_STATE_DIR=$usage"
@@ -2973,7 +3074,7 @@ EOF
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$in_tree_runtime"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$in_tree_records"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$in_tree_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$in_tree_key"
   )
   st_hook post-tool-batch "$(rein_st_hook_payload sess-in-tree "$in_tree_proj" "$transcripts/sess-in-tree.jsonl")"
   if st_expect_status "rejects a runtime directory that sits under the lineage cwd" 1; then
@@ -3019,7 +3120,7 @@ EOF
       "${REIN_MANAGED_RUNTIME_ENV_NAME}=$in_tree_runtime"
       "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
       "${REIN_MANAGED_RECORDS_ENV_NAME}=$evade_cwd/$REIN_RECORDS_DIRNAME"
-      "${REIN_MANAGED_TOKEN_ENV_NAME}=$in_tree_token"
+      "${REIN_MANAGED_PROOF_ENV_NAME}=$in_tree_key"
     )
     st_hook post-tool-batch "$(rein_st_hook_payload sess-in-tree "$in_tree_proj" "$transcripts/sess-in-tree.jsonl")"
     if st_expect_status "rejects the in-tree runtime directory with the cwd spelled as ${evade}" 1; then
@@ -3046,7 +3147,7 @@ EOF
   printf '%s\n' "$in_tree_proj" >"$sibling_runtime/$REIN_OWNER_BASENAME"
   rein_ensure_runtime_token "$sibling_runtime" ||
     st_fail "the prefix-sharing runtime fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
-  sibling_token="$REIN_RUNTIME_TOKEN"
+  sibling_key="$REIN_MARKER_KEY_FILE"
   ST_ENV=("${ST_ENV_BASE[@]}"
     "REIN_USAGE_STATE_DIR=$usage"
     "${REIN_MANAGED_ENV_NAME}=1"
@@ -3054,7 +3155,7 @@ EOF
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$sibling_runtime"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$in_tree_records"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$sibling_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$sibling_key"
   )
   st_hook post-tool-batch "$(rein_st_hook_payload sess-in-tree "$in_tree_proj" "$transcripts/sess-in-tree.jsonl")"
   st_expect_silent "a runtime directory that only shares a prefix with the cwd still passes"
@@ -4650,7 +4751,7 @@ DATESHIM
   printf '%s\n' "$plain_proj" >"$plain_runtime/$REIN_OWNER_BASENAME"
   rein_ensure_runtime_token "$plain_runtime" ||
     st_fail "the no-lineage fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
-  plain_token="$REIN_RUNTIME_TOKEN"
+  plain_key="$REIN_MARKER_KEY_FILE"
   ST_ENV=("${ST_ENV_BASE[@]}"
     "REIN_USAGE_STATE_DIR=$usage"
     "${REIN_MANAGED_ENV_NAME}=1"
@@ -4658,7 +4759,7 @@ DATESHIM
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$plain_runtime"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$plain_proj/$REIN_RECORDS_DIRNAME"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$plain_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$plain_key"
   )
   st_hook session-start "$(rein_st_hook_payload sess-start "$plain_proj" "$transcripts/sess-start.jsonl")"
   st_expect_not_contains "never prints the lineage line with no lineage" "Lineage: generation"
@@ -4768,7 +4869,7 @@ DATESHIM
   printf '%s\n' "$proj" >"$runtime2/$REIN_OWNER_BASENAME"
   rein_ensure_runtime_token "$runtime2" ||
     st_fail "the rooted lineage fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
-  runtime2_token="$REIN_RUNTIME_TOKEN"
+  runtime2_key="$REIN_MARKER_KEY_FILE"
   printf 'handoff_path=%s\n' "$tmp/handoff.md" >"$user_config2"
   # Project config is shared between the two lineages, but the approval record sits next to the
   # user config -- required per lineage.
@@ -4784,7 +4885,7 @@ DATESHIM
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$runtime2"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$user_config2"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$records2"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$runtime2_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$runtime2_key"
   )
   before="$(st_log_lines "$hook_log")"
   st_hook stop "$(rein_st_hook_payload sess-root "$proj" "$transcripts/sess-root.jsonl" '{"background_tasks":[]}')"
@@ -4842,7 +4943,7 @@ DATESHIM
   printf '%s\n' "$proj" >"$runtime3/$REIN_OWNER_BASENAME"
   rein_ensure_runtime_token "$runtime3" ||
     st_fail "the default-resolution lineage fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
-  runtime3_token="$REIN_RUNTIME_TOKEN"
+  runtime3_key="$REIN_MARKER_KEY_FILE"
   rein_st_write_pointer "$records3/$REIN_POINTER_BASENAME" "sess-root3" "current" "$proj" 1
   rein_st_write_usage "$usage" sess-root3 25
   ST_ENV=("${ST_ENV_BASE[@]}"
@@ -4851,7 +4952,7 @@ DATESHIM
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$runtime3"
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/user-config"
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$records3"
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$runtime3_token"
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$runtime3_key"
   )
   st_hook stop "$(rein_st_hook_payload sess-root3 "$proj" "$transcripts/sess-root3.jsonl" '{"background_tasks":[]}')"
   st_expect_json "still blocks the stop for a lineage with the default document" '.decision == "block"'

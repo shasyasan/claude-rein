@@ -19,6 +19,8 @@
 #       didn't itself see
 #   (5) a lineage-token draw that doesn't come back as 64 hex characters places nothing (no
 #       padding, no retry, no weaker value left behind)
+#   (5b) the marker key file has one writer that places it for a lineage whose token predates it,
+#       keeps the same file across calls, and refuses rather than overwrites or chooses
 #   (6) resolving the short job ID runs the same entry check on the enumeration as the liveness
 #       judgment (an unreadable body never comes back as "no match")
 #   (7) a process's identity is one string no matter which time zone the reader runs under
@@ -84,6 +86,7 @@ st_section_common_contracts() {
   local cc_dir cc_bin cc_body cc_out cc_rc cc_lock cc_gone cc_done cc_watch cc_err cc_pid
   local cc_real_od cc_token_dir cc_hex32 cc_hex64 cc_draw cc_draw_kind
   local cc_agents cc_tz_dir cc_tz_here cc_tz_far cc_lock_tz
+  local cc_key_dir cc_key_token cc_key_file
 
   cc_dir="$tmp/common-contracts"
   mkdir -p "$cc_dir"
@@ -374,6 +377,89 @@ EOF
   esac
   st_expect_true "the token a real draw places is the declared width" \
     test "$(wc -c <"$cc_token_dir/$REIN_TOKEN_BASENAME" | tr -d ' ')" -eq "$((REIN_TOKEN_HEX_LEN + 1))"
+
+  # (5b) The marker key file: one writer, one file per lineage, never redrawn, never overwritten.
+  #
+  # The managed marker carries this file's path as its proof (the session's environment scrubbing
+  # removes a secret carried as a value), so what a launch names has to be the same file for the
+  # whole life of the lineage, and nothing but what rein placed may ever be taken as it.
+  cc_key_dir="$cc_dir/key-runtime"
+  rm -rf "$cc_key_dir"
+  mkdir -p "$cc_key_dir"
+  chmod 755 "$cc_key_dir"
+  # A lineage whose token predates the key file: the token is placed and the key file removed, so
+  # what follows is exactly the state every lineage provisioned before the key file existed is in.
+  rein_ensure_runtime_token "$cc_key_dir" >/dev/null 2>&1
+  cc_key_token="$REIN_RUNTIME_TOKEN"
+  rm -f "$cc_key_dir/$REIN_MARKER_KEY_PREFIX"*
+  if rein_ensure_runtime_token "$cc_key_dir"; then
+    cc_key_file="$REIN_MARKER_KEY_FILE"
+    st_ok
+  else
+    cc_key_file=""
+    st_fail "a lineage with a token and no marker key file gets one" "$REIN_RUNTIME_ERROR"
+  fi
+  st_expect_true "the placed key file holds the token already there, not a redrawn one" \
+    test "$REIN_RUNTIME_TOKEN" = "$cc_key_token" -a -n "$cc_key_file" -a \
+    "$(cat "$cc_key_file" 2>/dev/null)" = "$cc_key_token"
+  st_expect_true "the key file's name carries a nonce of the declared shape" \
+    rein_marker_key_nonce_ok "${cc_key_file##*/"$REIN_MARKER_KEY_PREFIX"}"
+  st_expect_true "the key file is placed at 0600" \
+    test "$(stat -f '%Lp' "$cc_key_file" 2>/dev/null)" = "600"
+  st_expect_true "the nonce file is placed at 0600" \
+    test "$(stat -f '%Lp' "$cc_key_dir/$REIN_MARKER_KEY_NAME_BASENAME" 2>/dev/null)" = "600"
+  st_expect_true "the runtime directory is made unlistable by other users" \
+    test "$(stat -f '%Lp' "$cc_key_dir" 2>/dev/null)" = "700"
+  # The writer again, as every later launch and every other provisioning side calls it: the same
+  # file, not a fresh one (a session launched earlier keeps matching against the file it names).
+  rein_ensure_marker_key "$cc_key_dir"
+  st_expect_true "a second call keeps the same key file" test "$REIN_MARKER_KEY_FILE" = "$cc_key_file"
+  st_expect_true "a second call leaves exactly the nonce file and one key file" \
+    test "$(find "$cc_key_dir" -name "${REIN_MARKER_KEY_PREFIX}*" | wc -l | tr -d ' ')" -eq 2
+  # A second key-shaped entry is refused, whatever it holds -- rein never places one -- and the
+  # reason never carries either file's name (each could be a working proof).
+  printf '%s\n' "$cc_key_token" >"$cc_key_dir/${REIN_MARKER_KEY_PREFIX}00000000000000000000000000000000"
+  if rein_ensure_marker_key "$cc_key_dir"; then
+    st_fail "a runtime directory holding two marker key files is refused" "returned 0"
+  else
+    case "$REIN_RUNTIME_ERROR" in
+      *"${cc_key_file##*/}"* | *"00000000000000000000000000000000"*)
+        st_fail "the refusal for two marker key files never names either one" "$REIN_RUNTIME_ERROR"
+        ;;
+      *"holds more than one marker key file"*) st_ok ;;
+      *) st_fail "a runtime directory holding two marker key files is refused for that reason" "$REIN_RUNTIME_ERROR" ;;
+    esac
+  fi
+  st_expect_true "the refusal returns no key file" test -z "$REIN_MARKER_KEY_FILE"
+  rm -f "$cc_key_dir/${REIN_MARKER_KEY_PREFIX}00000000000000000000000000000000"
+  # A key file that does not hold the token, and a nonce file not in the nonce's shape, are both
+  # refused and left as they are (they may be something the user put there).
+  printf 'not-the-token\n' >"$cc_key_file"
+  if rein_ensure_marker_key "$cc_key_dir"; then
+    st_fail "a key file that does not hold the token is refused" "returned 0"
+  else
+    st_expect_true "a key file that does not hold the token is left as it is" \
+      test "$(cat "$cc_key_file")" = "not-the-token"
+  fi
+  printf '%s\n' "$cc_key_token" >"$cc_key_file"
+  cp -p "$cc_key_dir/$REIN_MARKER_KEY_NAME_BASENAME" "$cc_dir/key-name.saved"
+  printf 'NOT-A-NONCE\n' >"$cc_key_dir/$REIN_MARKER_KEY_NAME_BASENAME"
+  if rein_ensure_marker_key "$cc_key_dir"; then
+    st_fail "a nonce file not in the nonce's shape is refused" "returned 0"
+  else
+    st_expect_true "a nonce file not in the nonce's shape is left as it is" \
+      test "$(cat "$cc_key_dir/$REIN_MARKER_KEY_NAME_BASENAME")" = "NOT-A-NONCE"
+  fi
+  mv -f "$cc_dir/key-name.saved" "$cc_key_dir/$REIN_MARKER_KEY_NAME_BASENAME"
+  # Without the token in hand there is nothing to put in a key file: refused, nothing written.
+  rm -f "$cc_key_dir/$REIN_MARKER_KEY_PREFIX"*
+  REIN_RUNTIME_TOKEN=""
+  if rein_ensure_marker_key "$cc_key_dir"; then
+    st_fail "the key writer refuses without the token in hand" "returned 0"
+  else
+    st_expect_true "the key writer writes nothing without the token in hand" \
+      test -z "$(find "$cc_key_dir" -name "${REIN_MARKER_KEY_PREFIX}*")"
+  fi
 
   # (6) Resolving the short job ID runs the same entry check as the liveness judgment (agents-02).
   #

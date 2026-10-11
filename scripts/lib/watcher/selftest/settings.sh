@@ -57,30 +57,35 @@ st_section_settings() {
       marker_names_json="$(printf '%s\n' "${REIN_MANAGED_MARKER_ENVS[@]}" | jq -Rsc 'split("\n") | map(select(. != "")) | sort')"
       # (1) never discards the consumer's own values (2) forces isolation to none (3) the managed
       # marker's set of names matches, and (4) each value points at this lineage.
-      # The token column is compared against **what the runtime directory actually holds**, read
-      # through the shared reader. The value is drawn once when the lineage is provisioned, so
-      # comparing against the file is what pins "the successor is handed this lineage's own
-      # token" -- a check that only asked for some 64-character value would stay green if the
-      # writer drew a fresh one per launch, which is exactly the shape that would make a
-      # successor's hooks refuse the lineage they were launched for.
+      # The proof column is compared against **what the runtime directory actually holds**: the
+      # key file its nonce file names, read without going through the writer. Both are drawn once
+      # when the lineage is provisioned, so comparing against them is what pins "the successor is
+      # handed this lineage's own proof" -- a check that only asked for some path would stay green
+      # if the writer drew a fresh key per launch, which is exactly the shape that would leave a
+      # session whose launch settings are gone matching against a file nobody keeps.
+      settings_proof=""
       if ! rein_read_runtime_token "$ST_RUNTIME"; then
         st_fail "the launch reads this lineage's token" "$REIN_RUNTIME_ERROR"
-      elif printf '%s' "$settings_json" | jq -e \
+      elif ! rein_read_one_line "$ST_RUNTIME/$REIN_MARKER_KEY_NAME_BASENAME"; then
+        st_fail "the launch leaves this lineage's marker key nonce file in place" \
+          "$ST_RUNTIME/$REIN_MARKER_KEY_NAME_BASENAME"
+      elif settings_proof="$ST_RUNTIME/${REIN_MARKER_KEY_PREFIX}${REIN_ONE_LINE}" &&
+        printf '%s' "$settings_json" | jq -e \
         --argjson marker_names "$marker_names_json" \
         --arg k_managed "$REIN_MANAGED_ENV_NAME" --arg k_cwd "$REIN_MANAGED_CWD_ENV_NAME" \
         --arg k_runtime "$REIN_MANAGED_RUNTIME_ENV_NAME" --arg k_file "$REIN_MANAGED_SETTINGS_ENV_NAME" \
         --arg k_config "$REIN_MANAGED_CONFIG_ENV_NAME" --arg k_records "$REIN_MANAGED_RECORDS_ENV_NAME" \
-        --arg k_token "$REIN_MANAGED_TOKEN_ENV_NAME" \
+        --arg k_proof "$REIN_MANAGED_PROOF_ENV_NAME" \
         --arg cwd "$ST_CWD" --arg runtime "$ST_RUNTIME" --arg file "$settings_file" \
         --arg config "$ST_USER_CONFIG" --arg records "$ST_CWD/$REIN_RECORDS_DIRNAME" \
-        --arg token "$REIN_RUNTIME_TOKEN" '
+        --arg proof "$settings_proof" '
           .env.USER_KEY == "user-value" and .worktree.other == "keep"
           and .worktree.bgIsolation == "none"
           and ((.env | keys | map(select(startswith("REIN_"))) | sort) == $marker_names)
           and .env[$k_managed] == "1" and .env[$k_cwd] == $cwd
           and .env[$k_runtime] == $runtime and .env[$k_file] == $file
           and .env[$k_config] == $config and .env[$k_records] == $records
-          and .env[$k_token] == $token' >/dev/null 2>&1; then
+          and .env[$k_proof] == $proof' >/dev/null 2>&1; then
         st_ok
       else
         st_fail "the launch settings carry both the consumer's values and the managed marker" \
@@ -93,6 +98,22 @@ st_section_settings() {
         st_ok
       else
         st_fail "places the lineage token at 0600" "$(stat -f '%Lp' "$ST_RUNTIME/$REIN_TOKEN_BASENAME" 2>/dev/null)"
+      fi
+      # The key file the marker names holds the token, readable only by this user, and the
+      # directory it sits in cannot be listed by anyone else -- its name is the proof, and a
+      # listable directory would hand that name to every other user on this machine.
+      if [ -n "$settings_proof" ] && rein_read_one_line "$settings_proof" &&
+        [ "$REIN_ONE_LINE" = "$REIN_RUNTIME_TOKEN" ] &&
+        [ "$(stat -f '%Lp' "$settings_proof" 2>/dev/null)" = "600" ]; then
+        st_ok
+      else
+        st_fail "the key file the marker names holds this lineage's token at 0600" \
+          "${settings_proof:-(no proof)} $(stat -f '%Lp' "$settings_proof" 2>/dev/null)"
+      fi
+      if [ "$(stat -f '%Lp' "$ST_RUNTIME" 2>/dev/null)" = "700" ]; then
+        st_ok
+      else
+        st_fail "keeps the runtime directory unlistable by other users" "$(stat -f '%Lp' "$ST_RUNTIME" 2>/dev/null)"
       fi
       # Placed readable only by this user, since it can hold secrets. Read off the copy, which is
       # taken with the mode preserved (`cp -p`).
@@ -133,11 +154,11 @@ st_section_settings() {
     fi
   fi
 
-  # **The lineage token stays put across generations.** The successor launched above becomes the
-  # predecessor of the next one, and its hooks are checked against the same runtime directory --
-  # so a token redrawn per launch would leave every generation after the first holding a marker
-  # its own hooks refuse, and the lineage would go silent with nothing but stderr inside a
-  # session to say why.
+  # **The proof stays put across generations.** The successor launched above becomes the
+  # predecessor of the next one, and its hooks (and its statusline, long after its launch settings
+  # are gone) are checked against the same runtime directory -- so a key file redrawn per launch
+  # would leave every generation after the first holding a marker that names a file nobody keeps,
+  # and the lineage would go silent with nothing but stderr inside a session to say why.
   # This is the **2nd generation of the same lineage** (the case directory, and so the runtime
   # directory and the token in it, are kept). Only the session the current pointer names may
   # request a handover (R10), so the marker names the successor from the round above.
@@ -145,7 +166,7 @@ st_section_settings() {
   # reading a stale copy would compare the first round against itself and pass no matter what the
   # writer did. That the second round really launched is checked before the comparison, for the
   # same reason.
-  settings_token_first="$(jq -r --arg k "$REIN_MANAGED_TOKEN_ENV_NAME" '.env[$k] // ""' "$ST_LOG.settings" 2>/dev/null)"
+  settings_token_first="$(jq -r --arg k "$REIN_MANAGED_PROOF_ENV_NAME" '.env[$k] // ""' "$ST_LOG.settings" 2>/dev/null)"
   rein_st_write_marker "$ST_RUNTIME/$REIN_MARKER_BASENAME" "succ-1" "$(rein_iso_now)" "$ST_HANDOFF" "$ST_CWD"
   rein_st_write_agents "$ST_AGENTS" "$ST_CWD" "succ-1"
   : >"$ST_LOG"
@@ -155,16 +176,79 @@ st_section_settings() {
   ST_SUCC_ID="succ-2"
   st_run_watcher
   unset ST_EXIT_AFTER_POLLS ST_PRED_ID ST_SUCC_ID
-  settings_token_second="$(jq -r --arg k "$REIN_MANAGED_TOKEN_ENV_NAME" '.env[$k] // ""' "$ST_LOG.settings" 2>/dev/null)"
+  settings_token_second="$(jq -r --arg k "$REIN_MANAGED_PROOF_ENV_NAME" '.env[$k] // ""' "$ST_LOG.settings" 2>/dev/null)"
   if [ ! -f "$ST_LOG.settings" ]; then
     st_fail "the 2nd generation launches a successor of its own" \
       "no launch settings were handed over on the second round: $(cat "$ST_LOG")"
   elif [ -n "$settings_token_first" ] && [ "$settings_token_first" = "$settings_token_second" ]; then
     st_ok
   else
-    st_fail "the successor of the successor is handed the same lineage token" \
+    st_fail "the successor of the successor is handed the same marker key file" \
       "first=[${settings_token_first}] second=[${settings_token_second}]"
   fi
+
+  # **A lineage whose token predates the marker key file gets one before its launch.** Every
+  # lineage provisioned before the key file existed holds `token` and nothing else, and a launch
+  # from it must still hand its successor a marker the hooks accept -- through the key file's one
+  # writer, holding the token that is already there (never a redrawn one, which would orphan every
+  # session of that lineage already running).
+  case_dir="$tmp/settings-legacy-lineage"
+  st_setup_case "$case_dir"
+  rein_ensure_runtime_token "$ST_RUNTIME" ||
+    st_fail "the legacy lineage fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
+  legacy_token="$REIN_RUNTIME_TOKEN"
+  rm -f "$ST_RUNTIME/$REIN_MARKER_KEY_PREFIX"*
+  if [ -z "$(find "$ST_RUNTIME" -name "${REIN_MARKER_KEY_PREFIX}*" -print 2>/dev/null)" ]; then
+    st_ok
+  else
+    st_fail "the legacy lineage fixture holds no marker key file" "$(ls -a "$ST_RUNTIME")"
+  fi
+  rein_st_write_marker "$ST_RUNTIME/$REIN_MARKER_BASENAME" "pred-1" "$(rein_iso_now)" "$ST_HANDOFF" "$ST_CWD"
+  ST_EXIT_AFTER_POLLS=2
+  st_run_watcher
+  unset ST_EXIT_AFTER_POLLS
+  legacy_proof="$(jq -r --arg k "$REIN_MANAGED_PROOF_ENV_NAME" '.env[$k] // ""' "$ST_LOG.settings" 2>/dev/null)"
+  if st_expect_status "a lineage with no marker key file still hands over" 0; then
+    if [ -n "$legacy_proof" ] && [ "${legacy_proof%/*}" = "$ST_RUNTIME" ] &&
+      rein_read_one_line "$legacy_proof" && [ "$REIN_ONE_LINE" = "$legacy_token" ]; then
+      st_ok
+    else
+      st_fail "a lineage with no marker key file gets one holding its existing token before the launch" \
+        "proof=[${legacy_proof}] $(ls -a "$ST_RUNTIME")"
+    fi
+  fi
+
+  # **A runtime directory holding a second marker key file refuses to launch.** rein never places
+  # more than one, so the extra one is something rein cannot account for; choosing between them
+  # would hand out a proof nobody can vouch for, and launching without one would start a session
+  # whose hooks refuse it. The launch is refused, and the reason says what to remove -- without
+  # printing either file's name, since a name is a working proof.
+  case_dir="$tmp/settings-extra-key"
+  st_setup_case "$case_dir"
+  rein_ensure_runtime_token "$ST_RUNTIME" ||
+    st_fail "the extra-key fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
+  extra_key_kept="$REIN_MARKER_KEY_FILE"
+  printf '%s\n' "$REIN_RUNTIME_TOKEN" >"$ST_RUNTIME/${REIN_MARKER_KEY_PREFIX}00000000000000000000000000000000"
+  rein_st_write_marker "$ST_RUNTIME/$REIN_MARKER_BASENAME" "pred-1" "$(rein_iso_now)" "$ST_HANDOFF" "$ST_CWD"
+  ST_EXIT_AFTER_POLLS=2
+  st_run_watcher
+  unset ST_EXIT_AFTER_POLLS
+  if [ "$(rein_st_count_sub "$ST_LOG" "--bg")" -eq 0 ]; then
+    st_ok
+  else
+    st_fail "never launches a successor while the runtime directory holds two marker key files" \
+      "claude --bg was called: $(cat "$ST_LOG")"
+  fi
+  case "$ST_OUT" in
+    *"holds more than one marker key file"*) st_ok ;;
+    *) st_fail "names the extra marker key file as the reason the launch was refused" "$ST_OUT" ;;
+  esac
+  case "$ST_OUT" in
+    *"${extra_key_kept##*/}"* | *"${REIN_MARKER_KEY_PREFIX}00000000000000000000000000000000"*)
+      st_fail "never prints a marker key file's name" "$ST_OUT"
+      ;;
+    *) st_ok ;;
+  esac
 
   # A consumer settings value that isn't an object is **rejected outright, never coerced** (never launch while isolation is still supposedly in effect).
   case_dir="$tmp/settings-not-object"
@@ -331,12 +415,22 @@ st_section_settings() {
   fi
   # The reason has to name the marker, not the launch. Launch confirmation already succeeded one
   # step earlier, so a reason that read like a launch failure would send the investigation to the
-  # wrong place -- the session is up; what failed is the marker reaching it.
+  # wrong place -- the session is up; what failed is the hook confirming the marker. And it must
+  # not assert that the hook never ran: a hook that ran and refused the marker leaves exactly the
+  # same trace here, and reading that refusal as "the hook did not run" is what sent a real
+  # investigation the wrong way. So both possibilities are named, along with the session whose own
+  # hook output holds a refusal's reason.
   case "$ST_OUT" in
-    *"the successor came up, but the temporary launch settings were still there"*"never reached its SessionStart hook"*)
+    *"the successor (succ-1) came up, but the temporary launch settings were still there"*"either that hook did not run, or it ran and refused the marker"*)
       st_ok
       ;;
-    *) st_fail "names the undelivered managed marker as the reason" "$ST_OUT" ;;
+    *) st_fail "names both ways the managed marker can go unconfirmed, and the session to read" "$ST_OUT" ;;
+  esac
+  case "$ST_OUT" in
+    *"never reached its SessionStart hook"*)
+      st_fail "never asserts the marker never reached the hook when a refusal looks the same" "$ST_OUT"
+      ;;
+    *) st_ok ;;
   esac
   # Nothing is left in the runtime directory afterwards: the session that would have deleted it is
   # the one being stepped down, so the watcher removes it. Leaving it would have the next `doctor`

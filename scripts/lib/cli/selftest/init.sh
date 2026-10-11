@@ -542,15 +542,21 @@ EOF
   # If init laid down something the hook rejects, this side goes silent (or fails loud) and the
   # case above stops meaning anything.
   init_optin_runtime="$tmp/init-optin-state/rein/$(rein_cwd_key "$init_optin_proj")"
-  # The marker's token is **read back out of what init placed**, never written here. That makes
-  # this case measure the link in both directions: init has to have drawn a token, and the hook
-  # has to accept that exact value. Hardcoding one here would leave the case green even if init
-  # stopped placing a token at all (the hook would then refuse every session of a lineage init
-  # set up, and nothing would say so).
+  # The marker's proof is **read back out of what init placed**, never written here. That makes
+  # this case measure the link in both directions: init has to have drawn a token and placed the
+  # marker key file holding it, and the hook has to accept that exact file. Building one here would
+  # leave the case green even if init stopped placing them at all (the hook would then refuse every
+  # session of a lineage init set up, and nothing would say so). The key file is found through the
+  # nonce file it is named by -- read only, never through the writer, which would place one itself.
+  init_optin_key=""
   if ! rein_read_runtime_token "$init_optin_runtime"; then
     st_fail "init places a lineage token in what it created" "$REIN_RUNTIME_ERROR"
+  elif ! rein_read_one_line "$init_optin_runtime/$REIN_MARKER_KEY_NAME_BASENAME"; then
+    st_fail "init places a marker key nonce file in what it created" \
+      "$init_optin_runtime/$REIN_MARKER_KEY_NAME_BASENAME"
   else
-    st_ok
+    init_optin_key="$init_optin_runtime/${REIN_MARKER_KEY_PREFIX}${REIN_ONE_LINE}"
+    st_expect_true "init places the marker key file its nonce file names" test -f "$init_optin_key"
   fi
   init_optin_out="$(printf '%s' "$init_optin_payload" | env "${init_optin_env[@]}" \
     "${REIN_MANAGED_ENV_NAME}=1" \
@@ -558,7 +564,7 @@ EOF
     "${REIN_MANAGED_RUNTIME_ENV_NAME}=$init_optin_runtime" \
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/init-optin-user-config" \
     "${REIN_MANAGED_RECORDS_ENV_NAME}=$init_optin_proj/$REIN_RECORDS_DIRNAME" \
-    "${REIN_MANAGED_TOKEN_ENV_NAME}=$REIN_RUNTIME_TOKEN" \
+    "${REIN_MANAGED_PROOF_ENV_NAME}=$init_optin_key" \
     "$ST_BASH" "$REPO_ROOT/$REIN_HOOK_RUNNER_RELPATH" --protocol "$REIN_HOOK_PROTOCOL" post-tool-batch 2>&1)"
   case "$init_optin_out" in
     *"Monitoring is not working"*) st_ok ;;
