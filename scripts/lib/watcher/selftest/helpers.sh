@@ -360,6 +360,7 @@ st_run_watcher() {
     "REIN_CMD_TIMEOUT_SEC=${ST_CMD_TIMEOUT:-60}"
     "FAKE_BG_SILENT=${ST_BG_SILENT:-0}"
     "FAKE_BG_FAIL=${ST_BG_FAIL:-0}"
+    "FAKE_BG_FAIL_ECHO_ARGS=${ST_BG_FAIL_ECHO_ARGS:-0}"
     # The launched session's hook deleting the temporary launch settings, and the watcher's grace
     # period for observing that deletion. The fake deletes it inside the `--bg` call itself, so on
     # the healthy path the wait ends on its first check and this value is never spent -- it is

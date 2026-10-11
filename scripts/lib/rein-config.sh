@@ -153,6 +153,7 @@ settings|SETTINGS|string|1||string (can hold a secret)|settings passed when laun
 runtime_dir|RUNTIME_DIR|abs-path|0||absolute path|location of runtime data (markers, locks, heartbeat)
 handoff_path|HANDOFF_PATH|abs-path|0||absolute path|where the handoff document lives
 kickoff_note_path|KICKOFF_NOTE_PATH|abs-path|0||absolute path|file that, at successor launch, points at just that location in one line
+successor_args_path|SUCCESSOR_ARGS_PATH|abs-path|0||absolute path|file holding a JSON array of strings, read at every successor launch and passed to claude after rein's own launch arguments
 usage_state_dir|USAGE_STATE_DIR|abs-path|0||absolute path|location of the usage record (the statusLine writes it; rein itself only reads it)
 EOF
 }
@@ -713,9 +714,9 @@ rein_config_resolve_files() {
 
 # A project config can be bundled into a cloned repository -- **whoever wrote it isn't
 # necessarily the user**. As a layer it's stronger than the user config, and it can set
-# `settings` (the successor session's launch settings), `model`, `kickoff_note_path`, and even
-# `runtime_dir` -- so its mere presence never makes it take effect. Following the same
-# discipline as direnv, **the content's hash is recorded on the user's side, and an explicit
+# `settings` (the successor session's launch settings), `model`, `kickoff_note_path`,
+# `successor_args_path` (extra launch arguments), and even `runtime_dir` -- so its mere
+# presence never makes it take effect. Following the same discipline as direnv, **the content's hash is recorded on the user's side, and an explicit
 # decision (`rein config allow` / `rein config deny`) is required the first time and whenever
 # the content changes**.
 #

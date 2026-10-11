@@ -118,6 +118,7 @@ st_config_default_list() {
     'runtime_dir=' \
     "handoff_path=$1" \
     'kickoff_note_path=' \
+    'successor_args_path=' \
     "usage_state_dir=${HOME:-}/.claude/state/context-usage" # home-base-exempt: the expected value for a default the implementation returns, built on the check side (not a location being resolved)
 }
 
@@ -212,10 +213,10 @@ EOF
   # would give a pin that breaks in 2 places when a key is added, and one of them ends up
   # unfixed. Every check after this one cross-checks against key_count instead.
   key_count="$(rein_config_keys | wc -l | tr -d ' ')"
-  if [ "$key_count" = "27" ]; then
+  if [ "$key_count" = "28" ]; then
     st_ok
   else
-    st_fail "pin the known-key count" "count isn't 27: ${key_count}"
+    st_fail "pin the known-key count" "count isn't 28: ${key_count}"
   fi
   # The known-keys table is expanded exactly once, at source time. Structurally confirms a
   # function that reruns the heredoc on every lookup hasn't come back (a performance

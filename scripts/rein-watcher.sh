@@ -55,6 +55,7 @@ WATCHER_LOG_MAX_BYTES=""
 CLAUDE_SETTINGS=""
 CLAUDE_MODEL=""
 KICKOFF_NOTE_PATH=""
+SUCCESSOR_ARGS_PATH=""
 
 TARGET_CWD=""
 RUNTIME_DIR_OPT=""
@@ -322,6 +323,7 @@ load_config_values() {
   rein_config_bind CLAUDE_SETTINGS settings || return 1
   rein_config_bind CLAUDE_MODEL model || return 1
   rein_config_bind KICKOFF_NOTE_PATH kickoff_note_path || return 1
+  rein_config_bind SUCCESSOR_ARGS_PATH successor_args_path || return 1
   return 0
 }
 
@@ -850,12 +852,239 @@ archive_marker() {
   CLAIMED_MARKER="$dest"
 }
 
-# Build a **single object** that layers the two things rein needs for launch on top of the
+# The caller's extra launch arguments (config `successor_args_path`), read **right before every
+# launch** -- the first generation's and every successor's -- so a caller can rewrite the file
+# between handovers and the next launch picks it up. The file is a JSON array of strings rather
+# than one argument per line because a value such as a system prompt carries newlines.
+# Every way the file can be unusable stops the launch (fail_stage) instead of launching without
+# the arguments: a successor launched without what the caller asked for (say, without the flag
+# that keeps it from reading the user's own settings) would run as a different kind of session
+# while the lineage reads as healthy.
+# **The values never reach a record.** Each reason names only which check failed and the path --
+# the caller is told to keep secrets out of the array, but a value can still be one (a system
+# prompt naming a private project, say), and the reasons land in the handover log and a GUI
+# notification.
+# The flags rein sets itself are refused rather than merged: `--settings` given twice has the
+# later one win outright (the measured fact behind build_managed_settings), so a caller's
+# `--settings` would silently drop the managed marker and the successor would be stepped down;
+# a second `--name` would break launch confirmation, which finds the successor by the name rein
+# chose. The canonical flag is what the reason names (never the element itself, so a short form
+# that carries its value attached, `-n<name>`, doesn't leak the value).
+# 0=loaded (SUCCESSOR_ARGS, empty when the key is unset) / 1=refused (reason in
+# SUCCESSOR_ARGS_ERROR)
+SUCCESSOR_ARGS=()
+SUCCESSOR_ARGS_REDACT=()
+SUCCESSOR_ARGS_ERROR=""
+SUCCESSOR_ARGS_SKIP_USER=0
+
+load_successor_args() {
+  local path="$SUCCESSOR_ARGS_PATH" record count="" status="" value flag
+  local -a values
+  SUCCESSOR_ARGS=()
+  SUCCESSOR_ARGS_REDACT=()
+  SUCCESSOR_ARGS_ERROR=""
+  SUCCESSOR_ARGS_SKIP_USER=0
+  [ -n "$path" ] || return 0
+  if [ ! -e "$path" ]; then
+    printf -v SUCCESSOR_ARGS_ERROR 'the successor arguments file named by successor_args_path does not exist: %s' "$path"
+    return 1
+  fi
+  if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+    printf -v SUCCESSOR_ARGS_ERROR 'the successor arguments file named by successor_args_path cannot be read as a regular file: %s' "$path"
+    return 1
+  fi
+  # One read of the file feeds both the shape check and the values (reading it twice would let a
+  # rewrite in between pass the check with one content and launch with another). jq emits the
+  # count, then each value, NUL-separated, and the reader appends jq's own exit code as the last
+  # record -- process substitution would otherwise swallow it, and a jq that died partway would
+  # read as a shorter, valid array. A value holding NUL is refused in the same check: it would
+  # split into two records here, and an argument can't carry one anyway.
+  values=()
+  while IFS= read -r -d '' record; do
+    values+=("$record")
+  done < <(
+    # shellcheck disable=SC2016  # jq program body (do not let the shell expand it)
+    jq -j 'if type == "array" and all(.[]; type == "string" and (contains("\u0000") | not))
+      then (length | tostring) + "\u0000", (.[] | . + "\u0000")
+      else error("shape") end' "$path" 2>/dev/null
+    printf 'rc=%s\0' "$?"
+  )
+  if [ "${#values[@]}" -ge 2 ]; then
+    count="${values[0]}"
+    status="${values[${#values[@]} - 1]}"
+  fi
+  if [ "$status" != "rc=0" ] || ! rein_is_nonneg_int "$count" ||
+    [ "$count" -ne "$((${#values[@]} - 2))" ]; then
+    printf -v SUCCESSOR_ARGS_ERROR 'the successor arguments file named by successor_args_path is not a JSON array of strings: %s' "$path"
+    return 1
+  fi
+  SUCCESSOR_ARGS=("${values[@]:1:$count}")
+  for value in ${SUCCESSOR_ARGS[@]+"${SUCCESSOR_ARGS[@]}"}; do
+    flag=""
+    case "$value" in
+      --bg | --background) flag="--bg" ;;
+      --name | --name=* | -n | -n?*) flag="--name" ;;
+      --settings | --settings=*) flag="--settings" ;;
+      --model | --model=*) flag="--model" ;;
+    esac
+    if [ -n "$flag" ]; then
+      printf -v SUCCESSOR_ARGS_ERROR 'the successor arguments file named by successor_args_path holds %s, which rein sets itself (pass settings through the settings key and the model through the model key): %s' \
+        "$flag" "$path"
+      SUCCESSOR_ARGS=()
+      return 1
+    fi
+  done
+  successor_args_redaction_list
+  successor_args_read_setting_sources || {
+    printf -v SUCCESSOR_ARGS_ERROR 'the successor arguments file named by successor_args_path ends with --setting-sources and no value: %s' "$path"
+    SUCCESSOR_ARGS=()
+    return 1
+  }
+  return 0
+}
+
+# What gets masked when `claude --bg`'s own output goes into a failure reason: each value, plus
+# each line of a value that spans lines -- the reason carries only stderr's last line, so a CLI
+# that echoed a multi-line system prompt back would leave just its last line there, which the
+# whole value no longer matches. Longest first, so a whole value is masked before one of its own
+# lines can break the match.
+successor_args_redaction_list() {
+  local value line i j tmp
+  local -a list
+  list=()
+  for value in ${SUCCESSOR_ARGS[@]+"${SUCCESSOR_ARGS[@]}"}; do
+    [ -n "$value" ] || continue
+    list+=("$value")
+    case "$value" in
+      *$'\n'*)
+        while IFS= read -r line; do
+          [ -n "$line" ] && list+=("$line")
+        done <<EOF
+$value
+EOF
+        ;;
+    esac
+  done
+  i=1
+  while [ "$i" -lt "${#list[@]}" ]; do
+    j="$i"
+    while [ "$j" -gt 0 ] && [ "${#list[j - 1]}" -lt "${#list[j]}" ]; do
+      tmp="${list[j]}"
+      list[j]="${list[j - 1]}"
+      list[j - 1]="$tmp"
+      j=$((j - 1))
+    done
+    i=$((i + 1))
+  done
+  SUCCESSOR_ARGS_REDACT=(${list[@]+"${list[@]}"})
+}
+
+redact_successor_args() {
+  local text="$1" value
+  for value in ${SUCCESSOR_ARGS_REDACT[@]+"${SUCCESSOR_ARGS_REDACT[@]}"}; do
+    text="$(rein_redact_settings "$text" "$value")"
+  done
+  printf '%s' "$text"
+}
+
+# The CLI's output can echo back what it was given, and the reason carries its last line -- so the
+# caller's arguments are masked in the collected output itself, **before** that line is cut to
+# the reason's length cap: masking the already-cut line would miss a value the cap cut in half and
+# leave its first part in the record.
+redact_successor_args_in_error_sink() {
+  local text
+  [ "${#SUCCESSOR_ARGS_REDACT[@]}" -gt 0 ] || return 0
+  [ -n "$REIN_ERR_FILE" ] && [ -f "$REIN_ERR_FILE" ] || return 0
+  text="$(cat "$REIN_ERR_FILE" 2>/dev/null)"
+  text="$(redact_successor_args "$text")"
+  printf '%s\n' "$text" >"$REIN_ERR_FILE" 2>/dev/null
+}
+
+# Whether the caller's arguments keep the successor from reading the user's own settings layer
+# (`--setting-sources` present, with no `user` among its comma-separated sources). rein's hooks
+# are registered by the plugin, and a plugin enabled in the user's settings is not loaded for
+# such a session (measured: `Registered 0 hooks from 3 plugins`) -- so its SessionStart never
+# deletes the temporary launch settings and the round steps the successor down. That case is the
+# one build_managed_settings carries rein's hooks for itself; a session that does read the user
+# layer gets the plugin's hooks already, and carrying them twice would fire every hook twice.
+# The array is read as a flat list (rein doesn't know which of the caller's flags take values);
+# the last occurrence wins, the same as the CLI's own parsing. A trailing `--setting-sources`
+# with no value can't be judged either way, so it fails rather than guessing.
+# 0=judged (SUCCESSOR_ARGS_SKIP_USER=1 when the user layer is left out) / 1=cannot judge
+successor_args_read_setting_sources() {
+  local i=0 n="${#SUCCESSOR_ARGS[@]}" found=0 sources="" src rest
+  while [ "$i" -lt "$n" ]; do
+    case "${SUCCESSOR_ARGS[$i]}" in
+      --setting-sources)
+        [ "$((i + 1))" -lt "$n" ] || return 1
+        found=1
+        sources="${SUCCESSOR_ARGS[$((i + 1))]}"
+        i=$((i + 2))
+        continue
+        ;;
+      --setting-sources=*)
+        found=1
+        sources="${SUCCESSOR_ARGS[$i]#--setting-sources=}"
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$found" -eq 1 ] || return 0
+  rest="$sources"
+  while :; do
+    src="${rest%%,*}"
+    src="${src#"${src%%[![:space:]]*}"}"
+    src="${src%"${src##*[![:space:]]}"}"
+    [ "$src" = "user" ] && return 0
+    case "$rest" in
+      *,*) rest="${rest#*,}" ;;
+      *) break ;;
+    esac
+  done
+  SUCCESSOR_ARGS_SKIP_USER=1
+  return 0
+}
+
+# rein's hooks as a session reads them from settings: the plugin's own registry
+# (`hooks/hooks.json`), **built from that file at every launch** so there is never a second copy
+# to drift from the one the plugin registers. `${CLAUDE_PLUGIN_ROOT}` is only expanded for a
+# plugin's own hooks, not for hooks in settings (measured), so it is replaced with the plugin's
+# root here -- this repository, the same place `hooks/hooks.json` is read from. Every event is
+# carried, each command keeping the launcher and the arguments the plugin registers, so the
+# calling protocol the runner checks stays the same.
+# The root is spliced into a double-quoted shell word, so a root holding a character that ends
+# or expands inside double quotes is refused instead of producing a command that runs something
+# else.
+# 0=built (in PLUGIN_HOOKS_JSON) / 1=cannot build (reason in MANAGED_SETTINGS_ERROR)
+PLUGIN_HOOKS_JSON=""
+build_plugin_hooks() {
+  local root="$REIN_BIN_ROOT" registry
+  PLUGIN_HOOKS_JSON=""
+  registry="$root/hooks/hooks.json"
+  case "$root" in
+    *'"'* | *'$'* | *'`'* | *\\* | *$'\n'* | *$'\r'*)
+      printf -v MANAGED_SETTINGS_ERROR 'the plugin root holds a character that cannot sit inside a hook command, so rein cannot hand its hooks to a successor that does not read the user settings layer: %s' "$root"
+      return 1
+      ;;
+  esac
+  # shellcheck disable=SC2016  # jq program body (do not let the shell expand it)
+  if ! PLUGIN_HOOKS_JSON="$(jq -c --arg root "$root" '
+    if (.hooks | type) == "object" and all(.hooks[]; type == "array")
+    then .hooks | walk(if type == "string" then split("${CLAUDE_PLUGIN_ROOT}") | join($root) else . end)
+    else error("shape") end' "$registry" 2>/dev/null)" || [ -z "$PLUGIN_HOOKS_JSON" ]; then
+    PLUGIN_HOOKS_JSON=""
+    printf -v MANAGED_SETTINGS_ERROR 'cannot read the plugin hook registry, so rein cannot hand its hooks to a successor that does not read the user settings layer: %s' "$registry"
+    return 1
+  fi
+  return 0
+}
+
+# Build a **single object** that layers what rein needs for launch on top of the
 # caller's settings (a file path or a JSON string, either works). `--settings` passed twice means
 # **the later one wins outright** (measured: the earlier one is dropped entirely), so the caller's
 # settings and rein's cannot be laid side by side -- they have to be merged.
 #
-# Only these two get layered in:
+# Only these get layered in (the third only for one kind of successor):
 #   (1) `worktree.bgIsolation = "none"` -- if the background session rein launches branches into
 #       `.claude/worktrees/`, both the successor's edits and the lineage records fall outside the
 #       main tree (regardless of the caller's settings).
@@ -869,6 +1098,9 @@ archive_marker() {
 #       differ from the default, and since the hook cannot re-derive them from the process
 #       environment, omitting them means the root lineage's hook reads the default config and
 #       writes records under `<cwd>/.rein/`.
+#   (3) rein's own hooks, **only when the caller's launch arguments keep the successor from reading
+#       the user settings layer** -- the plugin that registers them is not loaded there, and
+#       without its SessionStart nothing ever proves the marker in (2) arrived.
 # 0=built (in MANAGED_SETTINGS_FILE) / 1=cannot build (reason in MANAGED_SETTINGS_ERROR)
 MANAGED_SETTINGS_FILE=""
 MANAGED_SETTINGS_ERROR=""
@@ -975,6 +1207,24 @@ build_managed_settings() {
     MANAGED_SETTINGS_ERROR="cannot read settings as a JSON object (cannot build the launch settings. ${REIN_CONFIG_GET_HINT})"
     return 1
   fi
+  # (3), only for a successor that won't read the user settings layer (see
+  # successor_args_read_setting_sources). A separate step after the merge above, so a lineage
+  # that doesn't need it builds exactly the object it always did. The caller's own hooks are kept
+  # and rein's are appended to each event's list -- the caller chose those hooks for the same
+  # session, and replacing them would drop them silently.
+  if [ "$SUCCESSOR_ARGS_SKIP_USER" = "1" ]; then
+    build_plugin_hooks || return 1
+    # shellcheck disable=SC2016  # jq program body (do not let the shell expand it)
+    if ! merged="$(printf '%s' "$merged" | jq -c --argjson plugin "$PLUGIN_HOOKS_JSON" '
+      if (.hooks // {} | type) == "object" and all((.hooks // {})[]; type == "array")
+      then .hooks = reduce ($plugin | to_entries[]) as $e (.hooks // {};
+        .[$e.key] = ((.[$e.key] // []) + $e.value))
+      else error("hooks") end' 2>/dev/null)" || [ -z "$merged" ]; then
+      rein_config_get_hint "$REIN_BIN" settings "$TARGET_CWD"
+      MANAGED_SETTINGS_ERROR="the hooks in settings are not an object of per-event lists, so rein cannot add its own hooks for a successor that does not read the user settings layer (${REIN_CONFIG_GET_HINT})"
+      return 1
+    fi
+  fi
   # The location is this run's own runtime directory (ownership already checked).
   # **Create-exclusive** plus 0600 = never write to an existing file or a symlink (settings can
   # contain credentials).
@@ -1008,6 +1258,13 @@ launch_successor() {
   # A heartbeat that cannot be written is a stage failure, the same as in the wait loops -- its
   # own return code, so the caller does not read it as a CLI exit code.
   write_heartbeat || return 92
+  # Read before the launch settings are built: whether the successor reads the user settings layer
+  # decides what goes into them. Its own return code, like the two below, so the caller never
+  # reads it as a CLI exit code.
+  if ! load_successor_args; then
+    printf '%s: %s\n' "$SCRIPT_NAME" "$SUCCESSOR_ARGS_ERROR" >&2
+    return 93
+  fi
   # The check for whether managed settings are forced runs through the shared library's judgment
   # (the same one `rein up` / `rein doctor` use). A round where it cannot be judged (unreadable,
   # broken) **launches anyway, with a warning**. The reason for not refusing is written verbatim
@@ -1034,6 +1291,9 @@ launch_successor() {
   if [ -n "$CLAUDE_MODEL" ]; then
     args+=(--model "$CLAUDE_MODEL")
   fi
+  # The caller's arguments go after rein's own and before the kickoff, so the kickoff stays the
+  # one positional argument at the end.
+  args+=(${SUCCESSOR_ARGS[@]+"${SUCCESSOR_ARGS[@]}"})
   args+=("$kickoff")
   # Call it with a cap. --bg is meant to return immediately, but if it does not, an unattended
   # watcher would hang forever.
@@ -1604,15 +1864,19 @@ launch_and_point() {
   rein_log_event "$LOG_FILE" "successor_launching" "$successor_name" "$generation" "$predecessor" ""
   launch_successor "$successor_name" "$kickoff"
   rc=$?
-  # A round that stopped before even entering the launch (isolation forced, cannot build launch
-  # settings) is never read as a CLI exit code -- misattributing the cause would send the fix to
-  # the wrong place.
+  # A round that stopped before even entering the launch (unusable caller arguments, isolation
+  # forced, cannot build launch settings) is never read as a CLI exit code -- misattributing the
+  # cause would send the fix to the wrong place.
   if [ "$rc" -eq 90 ]; then
     fail_stage "launching the successor" "$REIN_MANAGED_POLICY_ERROR" "$generation" "$predecessor"
     return 1
   fi
   if [ "$rc" -eq 91 ]; then
     fail_stage "launching the successor" "$MANAGED_SETTINGS_ERROR" "$generation" "$predecessor"
+    return 1
+  fi
+  if [ "$rc" -eq 93 ]; then
+    fail_stage "launching the successor" "$SUCCESSOR_ARGS_ERROR" "$generation" "$predecessor"
     return 1
   fi
   # The launch never happened (the heartbeat is written before it), so there is no successor to
@@ -1622,6 +1886,7 @@ launch_and_point() {
     return 1
   fi
   if [ "$rc" -ne 0 ]; then
+    redact_successor_args_in_error_sink
     printf -v detail 'claude --bg exited non-zero: %s' "$(rein_command_failure_detail "$rc")"
     # Even on a non-zero exit, the session may have come up before failing (arrived, then died).
     abandon_launched_successor "$generation" "$successor_name" "$since_ms" "$before" "$predecessor" ""

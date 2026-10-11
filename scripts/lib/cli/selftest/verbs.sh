@@ -1153,6 +1153,12 @@ EOF
     else
       st_fail "generation one is started exactly once" "$(cat "$verb_log")"
     fi
+    # Without --successor-name the first generation keeps the watcher's own naming.
+    if [ "$(rein_st_call_arg "$verb_log" "$(rein_st_call_index "$verb_log" "--bg")" 3)" = "${proj2##*/}-rein-g1" ]; then
+      st_ok
+    else
+      st_fail "up without --successor-name keeps the default name" "$(cat "$verb_log")"
+    fi
   fi
   # At the boundary of starting, the isolation environment variables are dropped. A background
   # session's hooks inherit the environment from the shared background service, so if the lineage
@@ -1206,6 +1212,48 @@ EOF
       st_fail "-B doesn't delegate to the seat either" "$(cat "$verb_log")"
     fi
   fi
+  # --successor-name names only the first generation `up` starts itself, so it is rejected next
+  # to suppressing that (the same reasoning as --handoff), refused without a value, and unused
+  # when a primary session is already there.
+  st_run_env --root "$root2" --cwd "$proj2" up --no-bootstrap --successor-name "named-g1"
+  st_expect_reject "rejects --no-bootstrap and --successor-name given together" 2 "cannot both be given"
+  st_run_env --root "$root2" --cwd "$proj2" up -d --successor-name
+  st_expect_reject "rejects --successor-name with no value" 2 "--successor-name requires a value"
+  st_run_env --root "$root2" --cwd "$proj2" up -d --successor-name ""
+  st_expect_reject "rejects an empty --successor-name" 2 "--successor-name cannot take an empty value"
+  : >"$verb_log"
+  st_run_env --root "$root2" --cwd "$proj2" up -d --successor-name "named-g1"
+  if st_expect_status "up --successor-name with a primary session present returns" 0; then
+    st_expect_contains "reports the present primary session" "primary session is present"
+    if [ "$(rein_st_count_sub "$verb_log" "--bg")" -eq 0 ]; then
+      st_ok
+    else
+      st_fail "--successor-name starts nothing while a primary session is present" "$(cat "$verb_log")"
+    fi
+  fi
+  # Accepting side: with no primary session, the first generation takes the given name -- passed
+  # through to the watcher's bootstrap, which launches it and records it in the pointer.
+  # The fake CLI hands each launch the same session ID unless told otherwise, and the generation
+  # one started above already holds it -- a launch reusing it would never read as new.
+  rm -f "$records2/$REIN_POINTER_BASENAME"
+  : >"$verb_log"
+  ST_VERB_ENV+=("FAKE_SUCC_ID=succ-named")
+  st_run_env --root "$root2" --cwd "$proj2" up -d --successor-name "named-g1"
+  ST_VERB_ENV=("${ST_VERB_ENV[@]:0:${#ST_VERB_ENV[@]}-1}")
+  if st_expect_status "up --successor-name starts generation one" 0; then
+    if [ "$(rein_st_count_sub "$verb_log" "--bg")" -eq 1 ] &&
+      [ "$(rein_st_call_arg "$verb_log" "$(rein_st_call_index "$verb_log" "--bg")" 3)" = "named-g1" ]; then
+      st_ok
+    else
+      st_fail "up --successor-name launches the first generation under that name" "$(cat "$verb_log")"
+    fi
+    if [ "$(jq -r '.session_name' "$records2/$REIN_POINTER_BASENAME" 2>/dev/null)" = "named-g1" ]; then
+      st_ok
+    else
+      st_fail "the pointer records the name up was given" "$(cat "$records2/$REIN_POINTER_BASENAME" 2>/dev/null)"
+    fi
+  fi
+
   # A retired entry point is never silently ignored -- it's rejected as an unknown argument (handed back to whoever typed it).
   st_run_env --root "$root2" --cwd "$proj2" up --attach
   st_expect_reject "up doesn't accept --attach" 2 "unknown argument to up: --attach"

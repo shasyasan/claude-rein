@@ -259,12 +259,13 @@ Since this module never performs an OS-level process-termination operation, the 
 
 ## Settings a background session is launched with (assembled by rein)
 
-A session rein launches (the first one, or a successor) is handed **a single object layering two things on top of the user's own `settings`**, via a temp file (under the runtime directory, `0600`, created exclusively). Passing `--settings` twice makes the later one win (observed directly), so laying the user's own settings and rein's settings side by side isn't an option.
+A session rein launches (the first one, or a successor) is handed **a single object layering rein's own values on top of the user's own `settings`**, via a temp file (under the runtime directory, `0600`, created exclusively). Passing `--settings` twice makes the later one win (observed directly), so laying the user's own settings and rein's settings side by side isn't an option.
 
 | What gets layered on | Why |
 | --- | --- |
 | `worktree.bgIsolation = "none"` | By default, a background session launched at a cwd under git ends up branching its edits into `.claude/worktrees/`, taking both the successor's work and the lineage's own records off the real tree |
 | The managed marker's `env` | The marker lets hooks confirm the lineage without re-deriving it from cwd |
+| rein's own hooks (`hooks`), **only for a session whose launch arguments leave out the user settings layer** | The plugin that registers them isn't loaded in such a session, so nothing would delete this file and prove the marker arrived (the conditions and the shape are under "Extra launch arguments for the successor" in [the config specification](config.md)) |
 
 - Disabling isolation is **something rein applies only to the session it launches itself** (it's never written into the user's own settings).
 - **Before calling `claude`, the launch drops the lineage's own isolation environment variables** (`REIN_CONFIG_FILE` / `REIN_RUNTIME_DIR` / `REIN_RECORDS_ROOT`) -- a background session's hooks inherit their environment from the shared background service (observed), so if a lineage moved via `--root` is the one that first starts that service, its values would stick around for every background session in every generation after it, running hooks that keep pointing at a different lineage's location. The lineage's context is already carried by the managed marker (`env`) below, so dropping these never breaks how a successor resolves it.

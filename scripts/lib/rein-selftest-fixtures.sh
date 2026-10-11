@@ -817,6 +817,20 @@ case "$sub" in
       printf 'fake bg boom%s\n' "${fake_settings:+ --settings ${fake_settings}}" >&2 # shell-quote-exempt: not a one-liner meant to be pasted and typed -- this plays out a fake CLI echoing the received value verbatim (quoting it here would transform the raw value the redaction check needs to see)
       exit 3
     fi
+    if [ "${FAKE_BG_FAIL_ECHO_ARGS:-0}" = "1" ]; then
+      # Plays out a CLI that fails echoing back the arguments it was given, on one stderr line --
+      # the path by which a caller's launch arguments could reach the handover log and a
+      # notification. Echoed last-first without the kickoff, so the caller's arguments (which
+      # come last, just before the kickoff) lead the line instead of being cut off by the
+      # reason's length cap behind rein's own long arguments; newlines are folded to spaces, so a
+      # multi-line argument reaches the reason only as its lines.
+      fake_echo=()
+      for a in "$@"; do
+        fake_echo=("${a//$'\n'/ }" ${fake_echo[@]+"${fake_echo[@]}"})
+      done
+      printf 'fake bg boom %s\n' "${fake_echo[*]:1}" >&2
+      exit 3
+    fi
     if [ "${FAKE_BG_SILENT:-0}" = "1" ]; then
       exit 0
     fi

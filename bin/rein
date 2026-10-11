@@ -263,6 +263,7 @@ Command-specific options:
     -B, --no-bootstrap                     start only the watcher (implies --detach)
     -H, --handoff <path>                   set the handoff document for the first session
     -s, --settings <value>                 set the settings passed to the session
+        --successor-name <name>            set the first session's display name
 
   down
     -D, --runtime-dir <path>               set where runtime data is kept

@@ -134,7 +134,7 @@ clear_stale_seat_stop() {
 # Starts the first-generation primary session (via the watcher's --bootstrap, so the pointer
 # doesn't gain a second writer).
 run_bootstrap_now() {
-  local settings="$1" handoff="$2" args
+  local settings="$1" handoff="$2" successor_name="$3" args
   args=(--cwd "$TARGET_CWD" --bootstrap)
   if [ -n "$RUNTIME_DIR_OPT" ]; then
     args+=(--runtime-dir "$RUNTIME_DIR_OPT")
@@ -145,11 +145,14 @@ run_bootstrap_now() {
   if [ -n "$handoff" ]; then
     args+=(--handoff "$handoff")
   fi
+  if [ -n "$successor_name" ]; then
+    args+=(--successor-name "$successor_name")
+  fi
   "$REIN_WATCHER_SCRIPT_PATH" "${args[@]}"
 }
 
 cmd_up() {
-  local no_bootstrap=0 detach=0 handoff="" settings="" rc
+  local no_bootstrap=0 detach=0 handoff="" settings="" successor_name="" rc
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-bootstrap | -B)
@@ -176,6 +179,11 @@ cmd_up() {
         settings="$2"
         shift 2
         ;;
+      --successor-name)
+        need_value "--successor-name" $# "${2:-}" || return 2
+        successor_name="$2"
+        shift 2
+        ;;
       *)
         take_verb_opt "$@"
         rc=$?
@@ -196,6 +204,12 @@ cmd_up() {
   # started" would be the only thing returned.
   if [ "$no_bootstrap" -eq 1 ] && [ -n "$handoff" ]; then
     fail_usage "--no-bootstrap and --handoff cannot both be given (--handoff only affects starting the first generation)"
+    return 2
+  fi
+  # The same reasoning as `--handoff`: the name is only ever given to the first generation `up`
+  # starts itself.
+  if [ "$no_bootstrap" -eq 1 ] && [ -n "$successor_name" ]; then
+    fail_usage "--no-bootstrap and --successor-name cannot both be given (--successor-name only affects starting the first generation)"
     return 2
   fi
   # Skipping the session layer means the seat layer can't hold either (there is nothing to
@@ -257,7 +271,7 @@ cmd_up() {
       0) printf 'primary session is present: %s (%s)\n' "$MAIN_SESSION_ID" "${MAIN_SESSION_NAME:-unnamed}" ;;
       1)
         printf 'no primary session, starting the first generation (%s)\n' "$MAIN_SESSION_REASON"
-        run_bootstrap_now "$settings" "$handoff" || return 1
+        run_bootstrap_now "$settings" "$handoff" "$successor_name" || return 1
         ;;
       *)
         fail "$MAIN_SESSION_REASON"

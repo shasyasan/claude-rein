@@ -31,6 +31,9 @@
 # shellcheck source=./settings.sh
 . "$SCRIPT_DIR/lib/watcher/selftest/settings.sh"
 # shellcheck source-path=SCRIPTDIR
+# shellcheck source=./successor-args.sh
+. "$SCRIPT_DIR/lib/watcher/selftest/successor-args.sh"
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=./marker.sh
 . "$SCRIPT_DIR/lib/watcher/selftest/marker.sh"
 # shellcheck source-path=SCRIPTDIR
@@ -78,6 +81,7 @@ proc:final-output st_section_final_output
 proc:freshness st_section_freshness
 proc:successor st_section_successor
 proc:settings st_section_settings
+proc:successor-args st_section_successor_args
 proc:marker st_section_marker
 proc:bootstrap st_section_bootstrap
 proc:startup st_section_startup
