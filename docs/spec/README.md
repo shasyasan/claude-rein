@@ -44,6 +44,7 @@ The entry point is **handover contract design**; the rest are per-topic specific
 | The usage writer | `scripts/rein-statusline.sh` | Registered as the `statusLine` in the user's own settings; drops the session's usage percentage into the state file (where handover starts) |
 | The handover-request skill | `skills/request/SKILL.md` | `/rein:request` -- instructions for a session issuing a handover request, to run `rein request` |
 | The handoff skill | `skills/handoff/SKILL.md` | `/rein:handoff` -- instructions for **deciding where the handoff document lives**, and how much to read and write (it holds no format for the content itself) |
+| The locate skill | `skills/locate/SKILL.md` | `/rein:locate` -- how a session finds its own usage record and the `rein` command on PATH (SessionStart prints neither) |
 
 Why it's split this way (design decisions that don't fit in the table's cells):
 

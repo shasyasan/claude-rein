@@ -1838,16 +1838,15 @@ hook_session_start() {
   local path_rein
   hook_prepare
   hook_health_touch SessionStart
-  # The handover-request command runs `rein` from PATH (the hooks themselves run via the
-  # launcher inside the plugin, so they don't depend on PATH). Where it can't be run, this makes
-  # that clear right away.
-  printf '[rein] To look up context usage for this session: cat %s\n' \
-    "$(rein_shell_quote "$HOOK_STATE_FILE")"
+  # Where this session's usage record and the rein command live is **not** printed here: every
+  # session would carry those lines in its context while only the odd turn ever needs them. The
+  # `locate` skill (skills/locate/SKILL.md) looks both up on demand. What stays is the case that
+  # is a fault rather than a location -- the handover-request command runs `rein` from PATH (the
+  # hooks themselves run via the launcher inside the plugin, so they don't depend on PATH), and
+  # where it can't be run, this makes that clear right away.
   path_rein="$(command -v rein 2>/dev/null)"
   if [ -z "$path_rein" ]; then
     printf '[rein] rein is not on PATH (the handover-request command cannot be run; see rein doctor for install instructions)\n' # lineage-cmd-exempt: message shown exactly when rein is not on PATH -- this line itself can never be pasted and run (doctor prints a runnable form once it is installed)
-  else
-    printf '[rein] Command location: %s\n' "$path_rein"
   fi
   # A project setting not yet decided has not been applied. stderr isn't visible in the session,
   # so this surfaces it to the user once, at the start of the session (never as a recurring
@@ -2120,6 +2119,17 @@ st_run() {
   ST_OUT="$(cat "$ST_TMPDIR/out")"
   ST_ERR="$(cat "$ST_TMPDIR/err")"
   st_check_never_touched "$@"
+}
+
+# The same capture and isolation check as st_run, for a command other than this hook (a skill's
+# command block run as written). stdin is empty: nothing a session types into a skill's block
+# arrives on stdin either.
+st_run_command() {
+  env ${ST_ENV[@]+"${ST_ENV[@]}"} "$@" </dev/null >"$ST_TMPDIR/out" 2>"$ST_TMPDIR/err"
+  ST_STATUS=$?
+  ST_OUT="$(cat "$ST_TMPDIR/out")"
+  ST_ERR="$(cat "$ST_TMPDIR/err")"
+  st_check_never_touched "$1"
 }
 
 # Check that isolation hasn't broken, **once per launch**. A break only ever shows up as "a
@@ -4719,12 +4729,14 @@ DATESHIM
   ST_ENV=("${ST_ENV_MANAGED[@]}" "PATH=$sess_start_bin:$sess_start_path_bare")
   st_hook session-start "$(rein_st_hook_payload sess-start "$proj" "$transcripts/sess-start.jsonl")"
   if st_expect_status "SessionStart exits 0" 0; then
-    st_expect_contains "prints the usage-lookup line" "$usage/sess-start.json"
     st_expect_contains "prints the lineage's generation" "Lineage: generation 1"
-    # An installed machine prints **the real command's absolute path** (merely saying it exists
-    # would not name which command actually runs the handover request).
-    st_expect_contains "prints the real absolute path once installed" \
-      "[rein] Command location: $sess_start_bin/rein"
+    # The two locations are looked up through the locate skill instead (checked right below), so
+    # neither value reaches the session's context here. The needles are the values themselves,
+    # not the old wording -- a line that came back reworded would still carry the path.
+    st_expect_not_contains "never prints the usage record's location at session start" \
+      "$usage/sess-start.json"
+    st_expect_not_contains "never prints the command's location at session start" \
+      "$sess_start_bin/rein"
     st_expect_not_contains "never shows the not-installed message once installed" "rein is not on PATH"
   fi
   st_expect_true "SessionStart never touches the advisory marker" test ! -e "$hook_state/sess-start.notice"
@@ -4737,11 +4749,46 @@ DATESHIM
   if st_expect_status "SessionStart still exits 0 with no install" 0; then
     st_expect_contains "says the command cannot be run with no install" \
       "[rein] rein is not on PATH (the handover-request command cannot be run; see rein doctor for install instructions)" # lineage-cmd-exempt: needle pinning the message shown exactly when rein is not on PATH (a line that can never be pasted and run)
-    st_expect_not_contains "never shows the command's location with no install" "[rein] Command location:"
     # This is advisory (fail-open), not a stop -- the rest of the message is still printed in
     # full on the same turn.
-    st_expect_contains "still prints the usage-lookup line with no install" "$usage/sess-start.json"
+    st_expect_contains "still prints the lineage line with no install" "Lineage: generation 1"
+    st_expect_not_contains "never prints the usage record's location with no install" \
+      "$usage/sess-start.json"
   fi
+
+  # The locate skill: the one place the two locations are found now. Its command block is run
+  # as written in the skill, in the environment a session rein launched carries (the managed
+  # marker plus the session ID Claude Code sets), and it has to land on **the very file the
+  # hooks read** -- the record path is the hooks' own `<usage_state_dir>/<session_id>.json`,
+  # resolved through the lineage's config. The `rein` it runs is the real command, reached
+  # through a symlink on PATH the way an install places it.
+  locate_skill="$SCRIPTS_DIR/../skills/locate/SKILL.md"
+  locate_bin="$tmp/locate-bin"
+  mkdir -p "$locate_bin"
+  ln -s "$SCRIPTS_DIR/../bin/rein" "$locate_bin/rein"
+  # Exactly one runnable block, so "the block the skill tells the session to run" is never a
+  # guess between two.
+  st_expect_true "the locate skill holds exactly one sh block" \
+    test "$(grep -c '^```sh$' "$locate_skill")" -eq 1
+  locate_snippet="$(awk '/^```sh$/ { inside = 1; next } /^```$/ { inside = 0 } inside' "$locate_skill")"
+  ST_ENV=("${ST_ENV_MANAGED[@]}" "PATH=$locate_bin:$sess_start_path_bare"
+    "CLAUDE_CODE_SESSION_ID=sess-start")
+  st_run_command "$ST_BASH" -c "$locate_snippet"
+  if st_expect_status "the locate skill's block exits 0 in a session rein launched" 0; then
+    st_expect_contains "the locate skill names the record the hooks read" \
+      "usage record: $usage/sess-start.json"
+    st_expect_contains "the locate skill names the rein command on PATH" \
+      "rein command: $locate_bin/rein"
+  fi
+  # A session rein did not launch has no marker to resolve the lineage from. The block stops with
+  # the reason instead of printing a location resolved from somewhere else.
+  ST_ENV=("${ST_ENV_BASE[@]}" "PATH=$locate_bin:$sess_start_path_bare"
+    "CLAUDE_CODE_SESSION_ID=sess-start")
+  st_run_command "$ST_BASH" -c "$locate_snippet"
+  st_expect_true "the locate skill's block fails without the managed marker" test "$ST_STATUS" -ne 0
+  st_expect_not_contains "the locate skill names no record without the managed marker" "usage record:"
+  st_expect_err_contains "the locate skill says why without the managed marker" \
+    "rein did not launch this session"
   ST_ENV=("${ST_ENV_MANAGED[@]}")
   # A project with no lineage never prints the lineage line (never rings for a project not using
   # rein).

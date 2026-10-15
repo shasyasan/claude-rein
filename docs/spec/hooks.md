@@ -10,7 +10,7 @@ Hook registration, the three-step execution path, lineage resolution, shared rul
 | --- | --- | --- |
 | `PostToolBatch` (no matcher) | `post-tool-batch` | Injects the fact that a threshold was crossed, or a watch-mechanism anomaly, via `additionalContext` (with a cooldown) |
 | `Stop` | `stop` | When every condition is met, blocks the stop once per generation and pushes for a handover |
-| `SessionStart` | `session-start` | Prints one line each for the usage self-check instructions and rein's own liveness check (advisory only, fail-open) |
+| `SessionStart` | `session-start` | rein's own liveness check: one line each only for what is wrong (`rein` not on PATH, no usage location) plus the lineage's generation (advisory only, fail-open). Where the usage record and the command live is not printed -- the `locate` skill looks them up on demand |
 | `UserPromptSubmit` | `user-prompt-submit` | If the user speaks after a handover request has been submitted, places a marker that cancels that handover |
 | `SubagentStart` | `subagent-start` | Records the child that just started in the children ledger (`<runtime>/children/<session_id>.<agent_id>`) |
 | `SubagentStop` | `subagent-stop` | Removes that child's ledger entry |
@@ -168,6 +168,7 @@ On a call whose payload carries an `agent_id`, **every hook stays silent and tou
 The usage state file (`<usage_state_dir>/<session_id>.json`) is **read-only -- hooks never write it.** If it's missing, stale (past `usage_stale_sec`), or its value is corrupt, that's never silently passed through; it's reported instead, with a cooldown (passing it silently would be indistinguishable from "all quiet").
 
 - **The canonical source for its format (keys, types, time format, freshness) is [the usage record specification](usage-state.md)**; the writer is the `statusLine` setting in the user's own settings (a bundled writer can be registered there).
+- **Where the record lives is not announced at session start.** A session that needs its own usage figure looks the path up with the `locate` skill (`skills/locate/SKILL.md`), which resolves it from the same two inputs the hooks use -- the lineage's config (`REIN_MANAGED_CONFIG_FILE`) and the session ID -- so it lands on the file the hooks read; the selftest runs the skill's block as written and pins that.
 
 ### Confirming injection delivery
 
