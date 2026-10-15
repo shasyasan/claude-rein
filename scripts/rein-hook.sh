@@ -674,7 +674,7 @@ hook_verify_pending() {
     return 0
   fi
   hook_health_note undelivered "$nonce"
-  hook_emit_undelivered "$event" "$nonce"
+  hook_emit_undelivered "$event" "$nonce" "$transcript"
   hook_fire_log "$event" advisory "undelivered:${nonce}"
   exit 0
 }
@@ -743,20 +743,34 @@ hook_emit_handover() {
     "$1" "$HOOK_THRESHOLD_HANDOVER" "$2" "$HOOK_THRESHOLD_HANDOVER" "$REIN_HANDOFF_WRITING_RULES" "$3"
 }
 
+# The four watch-mechanism anomaly texts (missing, corrupt, stale, undelivered) tell the session
+# **what to do**, not just what it noticed. A bare "please check the cause" leaves the reader to
+# work out both the next step and whose step it is, while monitoring stays broken. The session
+# can check and repair the statusLine registration, its command, and the plugin's hook
+# registration on its own, so that is the instruction; only what it cannot repair goes to the
+# user.
+# All four carry a **path** in the body (the usage record `<usage_state_dir>/<session_id>.json`,
+# or the transcript), because "check that it writes this file" / "check that the text lands in
+# the transcript" cannot be followed without knowing which file: a lineage relocated with
+# `--root` reads its record somewhere other than the default, and a writer landing it in the
+# default place looks healthy from the outside. The path is a literal value from the config
+# layer or the payload and can contain `"` or `\` (both legal in a macOS filename). Embedding it
+# directly in a printf format string would corrupt the JSON -- **exactly the injection meant to
+# report an anomaly would be the one that silently fails, and precisely when the config itself
+# is broken.** The body is built into a variable and JSON encoding is left to jq (the same
+# discipline used on the stop-block side). jq is always present here: without it every event
+# returns before reading input.
 hook_emit_missing() {
-  printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"[rein] The usage state file was not found. Monitoring is not working (statusline is not configured, or its writer is malfunctioning). Please check the cause. [rein:%s]"}}\n' \
-    "$1" "$2"
+  local text
+  printf -v text '[rein] The usage state file was not found (%s). Monitoring is not working: no threshold check or handover can run without it. Check the statusLine entry in the Claude Code settings (statusLine.command) and the command it names -- that it is registered, that the command exists and runs, and that it writes this file at this path -- and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
+    "$2" "$3"
+  jq -nc --arg event "$1" --arg context "$text" \
+    '{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}}'
 }
 
-# These two carry a **path** in the body (`<usage_state_dir>/<session_id>.json`). The path is a
-# literal value from the config layer and can contain `"` or `\` (both legal in a macOS
-# filename). Embedding it directly in a printf format string would corrupt the JSON --
-# **exactly the injection meant to report an anomaly would be the one that silently fails, and
-# precisely when the config itself is broken.** The body is built into a variable and JSON
-# encoding is left to jq (the same discipline used on the stop-block side).
 hook_emit_invalid() {
   local text
-  printf -v text '[rein] Cannot read used_percentage from the state file (%s). This points to a problem with the writer or its payload. Please check the cause. [rein:%s]' \
+  printf -v text '[rein] Cannot read used_percentage from the state file (%s), so no threshold check can run. Check the contents of that file -- one JSON line whose context_window.used_percentage is a number from 0 to 100 -- and what the command in the statusLine entry of the Claude Code settings (statusLine.command) writes there, and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
     "$2" "$3"
   jq -nc --arg event "$1" --arg context "$text" \
     '{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}}'
@@ -766,15 +780,18 @@ hook_emit_invalid() {
 # can never drift apart).
 hook_emit_stale() {
   local text
-  printf -v text '[rein] The state file has not been updated in over %d minutes. statusline may have stopped (%s). [rein:%s]' \
+  printf -v text '[rein] The state file has not been updated in over %d minutes (%s), so threshold monitoring is working from an old number. Check the statusLine entry in the Claude Code settings (statusLine.command) and the command it names -- that it is registered, that the command exists and runs, and that it writes this file -- and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
     "$((HOOK_STALE_SEC / 60))" "$2" "$3"
   jq -nc --arg event "$1" --arg context "$text" \
     '{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}}'
 }
 
 hook_emit_undelivered() {
-  printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"[rein] The notice just sent did not reach the transcript (verification token %s). The monitoring injection path may be broken. Please check the cause. [rein:%s]"}}\n' \
-    "$1" "$2" "$(rein_nonce)"
+  local text
+  printf -v text '[rein] The notice just sent did not reach the transcript (verification token %s), so notices from rein may not be reaching this session. Check the injection path -- that the rein plugin is enabled and its hooks/hooks.json registers the PostToolBatch hook, and whether the transcript (%s) has any hook_additional_context entries from rein at all -- and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
+    "$2" "$3" "$(rein_nonce)"
+  jq -nc --arg event "$1" --arg context "$text" \
+    '{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}}'
 }
 
 # A handover request has been placed, but no watcher is around. There's no one to clear the
@@ -1477,7 +1494,7 @@ hook_advisory() {
   if ! hook_read_usage; then
     if [ ! -f "$HOOK_STATE_FILE" ]; then
       hook_take_notice state-missing-warned || exit 0
-      hook_emit_missing "$event" "$nonce"
+      hook_emit_missing "$event" "$HOOK_STATE_FILE" "$nonce"
       hook_fire_log "$event" advisory "state-missing"
       hook_pending_write "$nonce"
       exit 0
@@ -3457,7 +3474,16 @@ EOF
   # State missing means monitoring can't work. Silently letting it pass would be
   # indistinguishable from "all quiet."
   st_hook post-tool-batch "$(rein_st_hook_payload sess-missing "$proj" "$transcripts/sess-missing.jsonl")"
-  st_expect_contains "reports missing state" "statusline"
+  st_expect_contains "reports missing state" "Monitoring is not working"
+  # Each anomaly report is an instruction to act, not only a report: what to check and repair,
+  # where to go when it can't be repaired, and which file it is about. A wording that slides
+  # back to "please check the cause" fails here (missing, corrupt, and undelivered alike).
+  st_expect_contains "the missing-state warning names the file it looked for" "sess-missing.json"
+  st_expect_contains "the missing-state warning says to check and fix the statusLine entry and its command" \
+    "Check the statusLine entry in the Claude Code settings (statusLine.command) and the command it names"
+  st_expect_contains "the missing-state warning says to tell the user what can't be fixed" \
+    "If you cannot fix it, tell the user what you checked and what is wrong."
+  st_expect_not_contains "the missing-state warning is no longer a bare report" "Please check the cause."
   st_hook post-tool-batch "$(rein_st_hook_payload sess-missing "$proj" "$transcripts/sess-missing.jsonl")"
   st_expect_silent "the missing-state warning also honors its cooldown"
 
@@ -3468,6 +3494,13 @@ EOF
   st_hook post-tool-batch "$(rein_st_hook_payload sess-bad "$proj" "$transcripts/sess-bad.jsonl")"
   if st_expect_status "does not fail even on a corrupt value" 0; then
     st_expect_contains "reports the corrupt value" "used_percentage"
+    st_expect_contains "the corrupt-value warning says to check the file's shape" \
+      "Check the contents of that file -- one JSON line whose context_window.used_percentage is a number from 0 to 100"
+    st_expect_contains "the corrupt-value warning says to check what the statusLine command writes" \
+      "what the command in the statusLine entry of the Claude Code settings (statusLine.command) writes there"
+    st_expect_contains "the corrupt-value warning says to tell the user what can't be fixed" \
+      "If you cannot fix it, tell the user what you checked and what is wrong."
+    st_expect_not_contains "the corrupt-value warning is no longer a bare report" "Please check the cause."
   fi
 
   # A half-written state file (an unterminated value). The writer is outside rein, so a
@@ -3495,8 +3528,9 @@ EOF
   # value from the config layer, and it's legal in a macOS filename. Embedding the injection's
   # body directly in a printf format string would corrupt the output as JSON --
   # **exactly the injection meant to report an anomaly would be the one that silently fails, and
-  # precisely when the config itself is broken.** This checks both the unreadable-value side and
-  # the freshness side (a regression that fixes assembly on only one of them fails this).
+  # precisely when the config itself is broken.** This checks the missing side, the
+  # unreadable-value side, and the freshness side (a regression that fixes assembly on only some
+  # of them fails this).
   quoted_usage="$tmp/usage\"q"
   mkdir -p "$quoted_usage"
   rein_st_write_usage "$quoted_usage" sess-quoted '"NaN"'
@@ -3509,6 +3543,9 @@ EOF
   st_hook post-tool-batch "$(rein_st_hook_payload sess-quoted2 "$proj" "$transcripts/sess-quoted2.jsonl")"
   st_expect_json "the freshness warning is also valid JSON for the same location" \
     '.hookSpecificOutput.additionalContext | contains("sess-quoted2.json")'
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-quoted3 "$proj" "$transcripts/sess-quoted3.jsonl")"
+  st_expect_json "the missing-state warning is also valid JSON for the same location" \
+    '.hookSpecificOutput.additionalContext | contains("Monitoring is not working") and contains("usage\"q/sess-quoted3.json")'
   ST_ENV=("${ST_ENV_MANAGED[@]}")
 
   # Freshness is judged from the writer's own `at` timestamp (never spawns `stat`). This checks
@@ -3521,6 +3558,13 @@ EOF
     # reuse fails on this one line.
     st_expect_contains "the freshness warning includes the minute count" "over 3 minutes"
     st_expect_not_contains "freshness is never derived from the cooldown" "over 2 minutes"
+    # The warning is an instruction to act, not only a report: what to check and repair, and
+    # where to go when it can't be repaired. A wording that slides back to "may have stopped"
+    # fails here.
+    st_expect_contains "the freshness warning says to check and fix the statusLine entry and its command" \
+      "Check the statusLine entry in the Claude Code settings (statusLine.command) and the command it names"
+    st_expect_contains "the freshness warning says to tell the user what can't be fixed" \
+      "If you cannot fix it, tell the user what you checked and what is wrong."
   fi
   st_hook post-tool-batch "$(rein_st_hook_payload sess-stale "$proj" "$transcripts/sess-stale.jsonl")"
   st_expect_contains "falls through to the normal threshold check after the freshness warning" "10%"
@@ -3530,6 +3574,8 @@ EOF
   st_hook post-tool-batch "$(rein_st_hook_payload sess-midage "$proj" "$transcripts/sess-midage.jsonl")"
   st_expect_contains "falls through to the normal threshold check within the freshness window" "10%"
   st_expect_not_contains "emits no warning within the freshness window" "has not been updated in over"
+  st_expect_not_contains "gives no statusLine repair instruction within the freshness window" \
+    "Check the statusLine entry"
   # A writer that puts a space after `: ` is read from the same evidence (`at`, `used_percentage`)
   # just the same. This combines an old `at` with a new mtime, so this check fails if `at` isn't
   # actually being read.
@@ -3580,6 +3626,22 @@ EOF
   st_hook post-tool-batch "$(rein_st_hook_payload sess-lost "$proj" "$transcripts/sess-lost.jsonl")"
   st_expect_contains "reports a non-delivery" "rein-lost"
   st_expect_true "records the non-delivery in health state" test -f "$health/undelivered"
+  st_expect_contains "the non-delivery report names the transcript it searched" "sess-lost.jsonl"
+  st_expect_contains "the non-delivery report says to check the plugin's hook registration" \
+    "that the rein plugin is enabled and its hooks/hooks.json registers the PostToolBatch hook"
+  st_expect_contains "the non-delivery report says to check whether injections land in the transcript" \
+    "has any hook_additional_context entries from rein at all"
+  st_expect_contains "the non-delivery report says to tell the user what can't be fixed" \
+    "If you cannot fix it, tell the user what you checked and what is wrong."
+  st_expect_not_contains "the non-delivery report is no longer a bare report" "Please check the cause."
+  # The transcript path comes from the payload and can carry a JSON metacharacter; the report
+  # has to stay valid JSON and carry the path intact.
+  rein_st_write_usage "$usage" sess-lostq 12
+  printf '%s\n%s\n%s\n' "rein-lostq" "$transcripts/lost\"q.jsonl" "1" >"$hook_state/sess-lostq.pending-verify"
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-lostq "$proj" "$transcripts/sess-lostq.jsonl")"
+  st_expect_json "the non-delivery report stays valid JSON for a transcript path with a JSON metacharacter" \
+    '.hookSpecificOutput.additionalContext | contains("rein-lostq") and contains("lost\"q.jsonl")'
+  rm -f "$hook_state"/sess-lostq.*
   # Never checks within the grace period (never says "not delivered" before it's even had a
   # chance to be written to the transcript).
   rein_st_write_usage "$usage" sess-young 5
