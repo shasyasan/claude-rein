@@ -49,8 +49,8 @@ rein is that someone.
 statusLine writes that number down every turn, which is why switching it on is the last step of the setup below.
 
 Past the threshold, nothing is interrupted. rein tells the session to hand over at its next natural break, and the
-session picks the moment: it finishes the turn, waits out any subagent still running, writes the letter through to the
-end, and only then asks for the switch. That request is the ten seconds above. The successor is up and running before
+session picks the moment: it finishes the turn, waits out any subagent still running, has rein's handoff writer write
+the letter, and only then asks for the switch. That request is the ten seconds above. The successor is up and running before
 your terminal moves over to it, and the session you were talking to is stopped after that.
 
 ## Requirements
@@ -197,9 +197,12 @@ past, and only once, so a session that has already decided isn't stopped again.
 
 **The handoff document is the handover. Everything else is plumbing.**
 
-You never write it. Claude does. `rein init` puts a template in your project, and the session keeps it current at every
-boundary it reaches, not in the last ten seconds. When the switch comes, the retired session is stopped, and nothing of
-it reaches the successor except what the letter says.
+You never write it. Claude does, and not the session that is busy wrapping up: before it asks for the switch, that
+session launches rein's handoff writer (`rein:handoff-writer`), a fresh subagent whose only job is the letter. `rein init`
+puts a template in your project; the writer writes the letter afresh from the template, the previous version and the
+session's transcript, and carries a line forward only when it can point at the record that shows it still holds. Who
+launches the writer and when is spelled out in one place, the leaving side of `/rein:handoff`. When the switch comes,
+the retired session is stopped, and nothing of it reaches the successor except what the letter says.
 
 Four sections, and only these four:
 
@@ -212,16 +215,18 @@ Four sections, and only these four:
 
 - **Where things stand.** What is open right now, and where each piece of work keeps its own notes. Not what got
   finished: by the time anyone reads this, that's gone.
-- **Next steps.** What to do next, and which items have to be checked with a parallel session before they move.
+- **Next steps.** What the successor does next.
 - **In flight at handover.** The subagents and jobs that were running. They die with the session, so the successor knows
-  what to restart.
+  what to restart. A message that reaches the retiring session after it asked for the switch, and that isn't you
+  talking (a subagent's report, another session's message), is added here verbatim by rein, so it isn't lost with that
+  session.
 - **Standing decisions.** Rulings that still bind the work being handed over, quoted, each one naming what has to finish
   before it lapses.
 
 **A handover is refused if a section is missing or a new one has been added.** A section, once in, gets copied forward
 at every handover and never leaves until someone deletes it by hand. The letter is a working record, not a permanent
-one: it carries the work across the switch and no further. Where your project already has a home for permanent rules and
-procedures, the session is told to write them there instead.
+one: it carries the work across the switch and no further. A permanent decision goes under Next steps as one item, moving
+it to wherever your project keeps such things, and the successor does the move.
 
 ## Update
 

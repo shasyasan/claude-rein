@@ -236,7 +236,7 @@ init_runtime() {
 # somewhere else, that parent belongs to the user, so it's a fail rather than a silent
 # mkdir.
 init_handoff() {
-  local dry="$1" path dir
+  local dry="$1" path dir template
   if ! rein_config_bind path handoff_path; then
     fail "$REIN_CONFIG_ERROR"
     return 1
@@ -274,59 +274,19 @@ init_handoff() {
   fi
   # Created with the O_EXCL equivalent (noclobber): never writes through an existing file
   # or a dangling symlink's target.
-  # **The writing rules are filled in by printing the shared library's canonical text**
-  # (not copied into the template). Keeping a copy would let it go stale the day a rule is
-  # added, leaving whoever receives it unable to tell which one to follow -- the acceptance
-  # check only knows the terms it was told about at that time, so anything added later
-  # passes through unnoticed. A quoted heredoc doesn't expand variables, so this is split
-  # into two heredocs with one printed line in between.
+  # The template is the plugin's one file (the handoff writer reads the same file to write
+  # every later version afresh), so it's copied rather than assembled here. Its readability is
+  # checked first: the redirection creates the document before `cat` runs, so a missing
+  # template would otherwise leave an empty document that the next `init` refuses as an
+  # unacceptable shape.
+  template="$REPO_ROOT/$REIN_HANDOFF_TEMPLATE_RELPATH"
+  if [ ! -f "$template" ] || [ ! -r "$template" ]; then
+    fail "cannot read the handoff document template bundled with rein: ${template}"
+    return 1
+  fi
   if ! (
     set -o noclobber
-    {
-      cat <<'HANDOFF_TEMPLATE_HEAD'
-# Handoff document
-
-This file is the sole canonical document handed to the successor session at startup (no
-other document is pointed to). Write back to it at every work boundary, and finish writing
-it before you request a handover.
-
-**The accuracy of this handoff is the foundation this mechanism rests on. Don't cut corners
-on it** (even when prompted to hand over, the only thing to rush is deciding it's time --
-never the content here).
-
-HANDOFF_TEMPLATE_HEAD
-      printf '%s\n' "$REIN_HANDOFF_WRITING_RULES"
-      cat <<'HANDOFF_TEMPLATE_BODY'
-
-## Where things stand
-
-(How things stand right now. Don't write what's finished or closed -- by the time the
-successor reads this, whatever it pointed to is gone. Write **where the working memory for
-each piece of work in progress lives** -- all of them if several run in parallel; the
-details live there, not here. For an item another session is holding, name the owner: "held
-by live session X.")
-
-## Next steps
-
-(What to do next. Write "needs confirmation" only on an item that needs checking with a
-parallel session -- the successor won't check an item that doesn't say so.)
-
-## In flight at handover
-
-(A list of subagents and jobs. Assume they die at handover -- the successor doesn't wait
-assuming they're alive, and relaunches them from here if needed. Write "none" if there
-aren't any.)
-
-## Standing decisions
-
-(Decisions that bind subsequent work, quoted verbatim. Keep **only time-limited ones** --
-ones that hold for the specific task or phase currently being handed over, each one noting
-what has to finish before it lapses. **Don't put permanent rules here** -- doing so piles
-them up at every handover until this document turns into a place rules live. Move anything
-permanent to whatever your environment designates as canonical. Write "none" if there
-aren't any.)
-HANDOFF_TEMPLATE_BODY
-    } >"$path"
+    cat "$template" >"$path"
   ) 2>/dev/null; then
     fail "cannot lay down the handoff document template: ${path}"
     return 1

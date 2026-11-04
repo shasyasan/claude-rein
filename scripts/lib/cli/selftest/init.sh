@@ -111,27 +111,22 @@ st_section_init() {
   else
     st_fail "the template passes a handover request's own section check as-is" "$REIN_HANDOFF_SECTION_ERROR"
   fi
-  # The standing-decisions section only takes **time-limited** decisions. It used to also host
-  # permanent ones, but since those never lapse, they piled up at every handover, and the
-  # document turned into a place where rules lived (this actually happened). If the template doesn't
-  # demand a lapse condition, the distinction is left to whoever's writing it and disappears, and
-  # finished decisions linger, binding whatever comes after.
-  st_expect_true "the template makes a decision spell out its own lapse condition" \
-    grep -q 'what has to finish before it lapses' "$init_handoff_path"
-  st_expect_true "the template doesn't let permanent rules go here" \
-    grep -q "Don't put permanent rules here" "$init_handoff_path"
-  # The writing rules reach 3 firing points (the advisory, the handover trigger, and the
-  # stop-blocking text) as well as the template, but **not one of them keeps its own copy** -- the
-  # template splits its heredoc in two and prints the shared library's own canonical text to
-  # assemble itself. What's checked here is only whether that generation actually took effect,
-  # with the canonical text landing whole inside the template.
-  # **Doesn't check by listing key words** -- a listing only reflects the rules as they stood when
-  # it was written, so a 6th item added to the canonical text would leave the listing green while
-  # the template silently goes stale (there's no copy left to compare against, since none is kept).
-  # Matched as a fixed string (treating it as a regex would let this check silently go loose the
-  # day a metacharacter enters the canonical text).
-  st_expect_true "the template carries the writing-rules canon verbatim" \
-    grep -qF "$REIN_HANDOFF_WRITING_RULES" "$init_handoff_path"
+  # The rules for writing the document live only in the writer's definition, and the writer reads
+  # this template too: each section's parentheses say, in one sentence, only what goes there. A
+  # rule copied in here once told the writer the opposite of its own definition (to move a
+  # permanent decision to the project's canonical source itself).
+  st_expect_true "each section's parentheses are one sentence on what goes there" \
+    test -z "$(awk '/^\(/ && !/^\([^.]*\.\)$/' "$init_handoff_path")"
+  st_expect_true "the template carries no rule on permanent decisions" \
+    test -z "$(grep -i 'permanent' "$init_handoff_path")"
+  # The template is rein's one file, copied as-is -- the handoff writer reads that same file to
+  # write every later version, so a template assembled here would split from what the writer
+  # starts from.
+  st_expect_true "the template laid down is the bundled template, byte for byte" \
+    cmp -s "$REPO_ROOT/$REIN_HANDOFF_TEMPLATE_RELPATH" "$init_handoff_path"
+  # How to write the document lives only in the writer's definition; the template names the
+  # writer and carries none of its rules.
+  st_expect_true "the template names the handoff writer" grep -qF "$REIN_HANDOFF_WRITER_AGENT" "$init_handoff_path"
   # This one file is the location's owner claim, which every entry point (hooks included)
   # verifies before it reads or writes there. Nothing fires until `up` starts a session either
   # way -- hooks act only on a session rein launched -- no matter how installed and enabled the
@@ -139,6 +134,47 @@ st_section_init() {
   st_expect_contains "reports it set up the runtime data location" "set up the runtime data location for this project"
   st_expect_true "places the owner file" test -f "$init_owner"
   st_expect_true "the owner is the target work tree" test "$(head -1 "$init_owner")" = "$proj4"
+  # `rein status` prints the handoff writer's launch line for a session handing over before any
+  # notice, built by **the same function** the hooks use -- a skill that built it by hand resolved
+  # the template and the transcript differently. The transcript is this session's own, found by
+  # CLAUDE_CODE_SESSION_ID; anything but exactly one match prints the reason and no line (a
+  # writer handed a guessed transcript would carry the wrong session's lines forward).
+  init_sid="sess-by-hand"
+  init_transcript="$init_home/.claude/projects/-proj4/${init_sid}.jsonl"
+  mkdir -p "${init_transcript%/*}"
+  : >"$init_transcript"
+  ST_VERB_ENV+=("CLAUDE_CODE_SESSION_ID=${init_sid}")
+  st_run_env --root "$root4" --cwd "$proj4" status
+  rein_handoff_writer_text "$init_handoff_path" "$init_transcript"
+  if st_expect_status "status with this session's transcript ends with 0" 0; then
+    st_expect_contains "status carries the writer's launch line" "handoff writer: launch it with the text below"
+    case "$ST_OUT" in
+      *"$(printf '%s' "$REIN_HANDOFF_WRITER_TEXT")")
+        st_ok
+        ;;
+      *)
+        st_fail "status ends with the hooks' own launch text, as-is" "$ST_OUT"
+        ;;
+    esac
+    st_expect_contains "the launch line names the effective handoff document, this checkout's template, and the transcript" \
+      "Handoff document: $(rein_shell_quote "$init_handoff_path"). Template: $(rein_shell_quote "$REPO_ROOT/$REIN_HANDOFF_TEMPLATE_RELPATH"). Predecessor transcript: $(rein_shell_quote "$init_transcript")."
+  fi
+  mkdir -p "$init_home/.claude/projects/-other"
+  : >"$init_home/.claude/projects/-other/${init_sid}.jsonl"
+  st_run_env --root "$root4" --cwd "$proj4" status
+  st_expect_contains "two transcripts by that name print the reason, not a line" \
+    "handoff writer: no launch line (2 transcripts named ${init_sid}.jsonl under $init_home/.claude/projects, so which one is this session's can't be told)"
+  st_expect_not_contains "two transcripts by that name never print a prompt" "Predecessor transcript:"
+  rm -f "$init_home/.claude/projects/-other/${init_sid}.jsonl" "$init_transcript"
+  st_run_env --root "$root4" --cwd "$proj4" status
+  st_expect_contains "no transcript by that name prints the reason" \
+    "handoff writer: no launch line (no transcript named ${init_sid}.jsonl under $init_home/.claude/projects)"
+  ST_VERB_ENV=("${ST_VERB_ENV[@]:0:${#ST_VERB_ENV[@]}-1}")
+  ST_VERB_ENV+=("CLAUDE_CODE_SESSION_ID=")
+  st_run_env --root "$root4" --cwd "$proj4" status
+  st_expect_contains "outside a session, status says why there is no launch line" \
+    "handoff writer: no launch line (CLAUDE_CODE_SESSION_ID is not set (run this from the session that is handing over))"
+  ST_VERB_ENV=("${ST_VERB_ENV[@]:0:${#ST_VERB_ENV[@]}-1}")
   # A second run is idempotent (doesn't reinstall if already installed, doesn't reinstall if
   # already enabled, doesn't overwrite an existing document).
   printf 'a line the user added\n' >>"$init_handoff_path"

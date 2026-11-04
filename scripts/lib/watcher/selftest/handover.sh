@@ -51,13 +51,35 @@ st_section_handover() {
           st_fail "kickoff carries the handover request command" "the writer command was not given" "${kickoff_line}"
           ;;
       esac
-      # Restraint in how much to read (the first read is a fixed cost of every handover, so kickoff narrows the scope).
+      # What else to read is left to the document (rein doesn't know what a project's work needs).
       case "$kickoff_line" in
-        *"Read only the sections you need to resume, and do not re-read it in full or pre-read related documents"*)
+        *"What else to read, and how far, is for the handoff document to decide."*)
           st_ok
           ;;
         *)
-          st_fail "kickoff carries restraint about how much to read" "no restraint guidance: ${kickoff_line}"
+          st_fail "kickoff leaves what else to read to the document" "no reading guidance: ${kickoff_line}"
+          ;;
+      esac
+      # The first reply names the current status of every item in "Where things stand" (and who
+      # holds it, if another session does) -- measured on the receiving side, a successor told
+      # only to read the document resumed from its surface and dropped items it never named.
+      case "$kickoff_line" in
+        *'is for the handoff document to decide. In your first reply, for every item listed under "Where things stand" in the handoff document, state its current status and, if another session holds it, name that session.'*)
+          st_ok
+          ;;
+        *)
+          st_fail "kickoff asks the first reply for the status of every item in Where things stand" "${kickoff_line}"
+          ;;
+      esac
+      # Before the request line, the successor is pointed at the one place that says who writes
+      # the document and when -- with the request line alone, a successor handing over from
+      # kickoff never meets the writer and writes the document itself.
+      case "$kickoff_line" in
+        *"first have the handoff document updated as the leaving side of /rein:handoff says, then run the following line"*)
+          st_ok
+          ;;
+        *)
+          st_fail "kickoff points the request at the leaving side of /rein:handoff" "${kickoff_line}"
           ;;
       esac
       # Doesn't add extra material (no transcript path or the like, no extra places to read).

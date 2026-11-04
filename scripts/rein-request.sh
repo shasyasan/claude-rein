@@ -2003,7 +2003,8 @@ selftest() {
   st_run_request --cwd "$ST_CWD" --runtime-dir "$ST_RUNTIME" \
     --session-id "sess-extra-section" --handoff "$ST_HANDOFF"
   st_reject_case "fails on a document with a heading added that's not in the template" 1 "headings not in the template: \"## ${st_extra_section}\""
-  st_expect_contains "points to where permanent rules belong" "write them to whatever your environment designates as canonical instead"
+  st_expect_contains "tells the session to launch the writer again rather than fix it by hand" \
+    "Launch the handoff writer again (see the leaving side of /rein:handoff) and retry"
 
   # **Inside and outside a code fence.** A `##` inside a fence is never counted, and a `##`
   # **after a closing fence is counted** -- measuring only the accepting side by adding a fence

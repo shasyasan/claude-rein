@@ -1,6 +1,6 @@
 ---
 name: request
-description: The session requesting a handover places the handover request. Use this when usage is running low and you want to hand off to a successor session -- after finishing the handoff document, run the rein request command line kickoff pointed you to. Triggers on phrases like 'request a handover', 'start a successor', or 'hand this session off'.
+description: The session requesting a handover places the handover request. Use this when usage is running low and you want to hand off to a successor session -- once the handoff document has been updated as /rein:handoff's leaving side says, run the rein request command line kickoff pointed you to. Triggers on phrases like 'request a handover', 'start a successor', or 'hand this session off'.
 ---
 
 # Place a handover request
@@ -9,13 +9,13 @@ Issue a handover request from this session and have the watcher launch a success
 
 ## Steps
 
-1. **Finish writing the handoff document first** (where it lives and how it's structured is defined by `/rein:handoff`'s "leaving side" -- not repeated here). A handover request is validated on the assumption that the document is already complete.
+1. **First, have the handoff document updated as `/rein:handoff`'s "leaving side" says** (who writes it and when is defined there -- not repeated here). A handover request is validated on the assumption that the document is already complete.
 2. **Run the handover request command line kickoff pointed you to, exactly as given.** kickoff presents it as **one line set off by line breaks**, with paths already **quoted** (`'...'`). Don't drop arguments, reorder them, substitute a different value, or strip the quotes. Fill in only the placeholders.
 
    | Placeholder | What to put there |
    | --- | --- |
    | `<your session ID>` | This session's own ID. **Never guess it** (writing another session's ID makes the handover log and the external-stop target disagree). Stop and ask if you don't know it. |
-   | `<absolute path to the handoff document>` | The document you finished in step 1. It's the one document that shows up in the successor's kickoff. |
+   | `<absolute path to the handoff document>` | The document from step 1. It's the one document that shows up in the successor's kickoff. |
 
 3. Once you run it, the watcher launches the successor. **Don't start new work until told to.**
 
@@ -39,11 +39,11 @@ Call `rein` from PATH (the same form hooks return in their messages). If it isn'
 
 ## When a Stop gets blocked once
 
-For a primary session past the handover trigger (config's `threshold_handover`), the end of a turn gets blocked **exactly once per generation**, returning a reason nudging toward a handover. This is a decision point, not a forced termination -- **it never blocks twice in the same generation** (letting it pass just means the advisory keeps showing up from then on). Once blocked, either move on to steps 1-2 above (finish the document, then `rein request`), or use the snooze below. If you're close to done, it's fine to prioritize finishing -- just make sure to finish the document before you wrap up.
+For a primary session past the handover trigger (config's `threshold_handover`), the end of a turn gets blocked **exactly once per generation**, returning a reason nudging toward a handover. This is a decision point, not a forced termination -- **it never blocks twice in the same generation** (letting it pass just means the advisory keeps showing up from then on). Once blocked, either move on to steps 1-2 above, or use the snooze below. If you're close to done, it's fine to prioritize finishing -- just make sure the document gets updated as step 1 says before you wrap up.
 
 ## When you can't hand over yet
 
-If you're not at a good stopping point and can't place a handover request yet (i.e. can't finish the handoff document), you can **snooze the pressure to hand over for that period.**
+If you're not at a good stopping point and can't place a handover request yet, you can **snooze the pressure to hand over for that period.**
 
 ```sh
 rein --cwd <absolute path to the target project> snooze 30m
@@ -54,4 +54,4 @@ rein --cwd <absolute path to the target project> snooze 30m
 
 ## On failure
 
-A non-zero exit means the request wasn't placed -- don't finish your work as though the handover happened (no successor will launch). The reason goes to stderr. It might be the document: it doesn't exist, is empty (not finished yet, or wrong location), is in a shape that can't be accepted (a symlink, a directory), or has no resolvable path at all (a lineage where config's `handoff_path` was explicitly set empty). It might be **the watcher: it isn't running, or its state can't be determined** -- with nobody there to pick it up, the request isn't even written, so hand the stderr message to the user as-is and ask them to fix it, rather than trying to start the watcher yourself (for a lineage whose location is set via `--root` / `--runtime-dir`, the message instead points to running `rein up` with the same flags). Or it might be that **the document's section structure doesn't match the template** (a missing section, or a `##` heading that isn't in the template) -- this is one of the few reasons you **can fix on the spot**: move any extra section's content to its own canonical source before deleting it, add back at least the heading for any missing section, and retry (do this before escalating to the user). Other reasons: an unconsumed handover request already exists, or a prerequisite tool is missing. **Don't improvise a workaround** (hand-writing a marker file, or deleting an existing one, are both contract violations) -- report the reason to the user instead.
+A non-zero exit means the request wasn't placed -- don't finish your work as though the handover happened (no successor will launch). The reason goes to stderr. It might be the document: it doesn't exist, is empty (not finished yet, or wrong location), is in a shape that can't be accepted (a symlink, a directory), or has no resolvable path at all (a lineage where config's `handoff_path` was explicitly set empty). It might be **the watcher: it isn't running, or its state can't be determined** -- with nobody there to pick it up, the request isn't even written, so hand the stderr message to the user as-is and ask them to fix it, rather than trying to start the watcher yourself (for a lineage whose location is set via `--root` / `--runtime-dir`, the message instead points to running `rein up` with the same flags). Or it might be that **the document's section structure doesn't match the template** (a missing section, or a `##` heading that isn't in the template) -- this is one of the few reasons you **can fix on the spot**: have the document updated again as `/rein:handoff`'s "leaving side" says, and retry (do this before escalating to the user). Other reasons: an unconsumed handover request already exists, or a prerequisite tool is missing. **Don't improvise a workaround** (hand-writing a marker file, or deleting an existing one, are both contract violations) -- report the reason to the user instead.

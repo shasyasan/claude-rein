@@ -1362,8 +1362,11 @@ wait_for_successor() {
   done
 }
 
-# The kickoff communicates only "which document to read", "how much of it to read", and "the one
-# command line to run when it is your turn to request a handover". Making the successor reproduce
+# The kickoff communicates only "which document to read", "that the document decides what else to
+# read", and "the one command line to run when it is your turn to request a handover". How far to
+# read is left to the document because rein can't know what a project's work needs: a kickoff
+# that forbade reading further had successors resume from the document's surface without opening
+# the working memory it pointed to. Making the successor reproduce
 # the contract (schema, timestamp format, atomic write) from natural-language prose gets the
 # successor's own handover request rejected.
 # Do not pad it with extra material (a transcript path and the like) -- the amount the successor
@@ -1391,7 +1394,7 @@ build_kickoff() {
     "--session-id <your session ID> --handoff ${handoff_arg}"
   request_cmd="$REIN_LINEAGE_CMD"
   if [ -n "$handoff" ]; then
-    printf -v head 'You are taking over from a predecessor session. First read the handoff document at %s, then resume work from the "Where things stand" and "Next steps" it records. This is the only handoff document -- do not look for others. Read only the sections you need to resume, and do not re-read it in full or pre-read related documents.' "$handoff"
+    printf -v head 'You are taking over from a predecessor session. First read the handoff document at %s, then resume work from the "Where things stand" and "Next steps" it records. This is the only handoff document -- do not look for others. What else to read, and how far, is for the handoff document to decide. In your first reply, for every item listed under "Where things stand" in the handoff document, state its current status and, if another session holds it, name that session.' "$handoff"
   else
     head="Start work as this project's primary session."
   fi
@@ -1404,7 +1407,7 @@ build_kickoff() {
   # generation). The literal space in the format string is what keeps this sentence from running
   # into the previous one (`note` is either empty or already carries its own leading space).
   printf '%s%s %s\n%s\n%s' "$head" "$note" \
-    "When it is your turn to request a handover, run the following line exactly as-is (do not write the handover request JSON yourself):" \
+    "When it is your turn to request a handover, first have the handoff document updated as the leaving side of /rein:handoff says, then run the following line exactly as-is (do not write the handover request JSON yourself):" \
     "$request_cmd" \
     "After you run it, the watcher will launch your successor, so do not start new work until instructed."
 }

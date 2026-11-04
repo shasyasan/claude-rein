@@ -343,6 +343,59 @@ status_seat_line() {
   return 0
 }
 
+# The handoff writer's launch line, for a session that hands over before any of the hooks'
+# notices has given it one (handing over by hand). It comes from **the same one function** the
+# hooks use (rein_handoff_writer_text), so the two routes hand the writer the same materials --
+# built by hand in a skill, the template and the transcript were resolved differently there.
+# The transcript is this session's own: Claude Code keeps it as `<session ID>.jsonl` under its
+# per-project transcript directory, and the session ID is the environment's
+# CLAUDE_CODE_SESSION_ID (both rest on observation, not on a documented guarantee). Where that
+# can't be resolved to exactly one file, no line is printed, only the reason -- a writer handed
+# a guessed transcript would carry the wrong session's lines forward.
+STATUS_WRITER_REASON=""
+status_writer_text() {
+  local sid="${CLAUDE_CODE_SESSION_ID:-}" base file found="" count=0
+  STATUS_WRITER_REASON=""
+  if [ -z "$sid" ]; then
+    STATUS_WRITER_REASON="CLAUDE_CODE_SESSION_ID is not set (run this from the session that is handing over)"
+    return 1
+  fi
+  case "$sid" in
+    */* | *[[:space:]]* | *[*?[\\]*)
+      STATUS_WRITER_REASON="CLAUDE_CODE_SESSION_ID is not in the shape of a session ID: ${sid}"
+      return 1
+      ;;
+  esac
+  base="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    count=$((count + 1))
+    found="$file"
+  done < <(find "$base" -mindepth 2 -maxdepth 2 -type f -name "${sid}.jsonl" 2>/dev/null)
+  if [ "$count" -eq 0 ]; then
+    STATUS_WRITER_REASON="no transcript named ${sid}.jsonl under ${base}"
+    return 1
+  fi
+  if [ "$count" -gt 1 ]; then
+    STATUS_WRITER_REASON="${count} transcripts named ${sid}.jsonl under ${base}, so which one is this session's can't be told"
+    return 1
+  fi
+  if ! status_handoff_state; then
+    STATUS_WRITER_REASON="the handoff document can't be resolved (${REIN_CONFIG_ERROR})"
+    return 1
+  fi
+  rein_handoff_writer_text "$STATUS_HANDOFF_PATH" "$found"
+  return 0
+}
+
+status_writer_entry() {
+  if status_writer_text; then
+    printf 'handoff writer: launch it with the text below\n\n%s' "$REIN_HANDOFF_WRITER_TEXT"
+  else
+    printf 'handoff writer: no launch line (%s)\n' "$STATUS_WRITER_REASON"
+  fi
+}
+
 status_human() {
   local rc generation main_line watcher_line seat_line event seat_event agents
   agents="$(status_agents_snapshot)"
@@ -399,6 +452,9 @@ status_human() {
   else
     printf 'seat log: none\n'
   fi
+  # Last, because it is the only multi-line entry: the text runs to the end of the output, so
+  # nothing after it can be mistaken for part of the prompt to pass on.
+  status_writer_entry
   return 0
 }
 

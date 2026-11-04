@@ -1,0 +1,22 @@
+# Handoff document
+
+This file is the sole canonical document handed to the successor session at startup (no
+other document is pointed to). It is written by rein's handoff writer (the
+`rein:handoff-writer` agent), which the session launches before it requests a handover --
+how to write it lives in that agent's definition, not here.
+
+## Where things stand
+
+(How each piece of work in progress stands right now.)
+
+## Next steps
+
+(What the successor does next.)
+
+## In flight at handover
+
+(The subagents and jobs still running at the handover, which die with this session.)
+
+## Standing decisions
+
+(Time-limited decisions that bind the work being handed over.)

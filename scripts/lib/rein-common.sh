@@ -37,27 +37,21 @@ REIN_RECORDS_DIRNAME=".rein"
 # The default name of the handoff document (its location sits next to the records --
 # assembled only by rein_default_handoff_path).
 REIN_HANDOFF_BASENAME="handoff.md"
-# The canonical source for the handoff document's **writing rules**. **Not a single copy of it
-# exists anywhere else** -- the template (laid down by `rein init`), the advisory nudging a
-# handover, and the text that blocks a stop to force a handover all assemble from this one
-# value. Because the template is a quoted heredoc (no variable expansion happens inside it),
-# the heredoc is split in two and this value is emitted between the halves (copying the text
-# verbatim would mean that the day a rule gets added, only the stale copy survives, and the
-# recipient can't tell which one to follow).
-# **All three destinations carry it because each reaches a different audience.** The template
-# only takes effect on fresh creation, and the advisory is mutually exclusive with the
-# handover threshold via if/elif, so a session that jumps straight past the lower threshold to
-# the trigger threshold never sees it even once. Reaching **the session that is editing an
-# already-existing canonical document** (exactly the audience this mechanism targets) reliably
-# requires all three: the advisory, the handover trigger, and the stop-blocking text.
-# The location's concrete name is not spelled out here -- the mechanism that holds the
-# canonical location depends on the consuming environment, so baking in a concrete name would
-# split the help given between environments that have the mechanism and those that don't. It
-# stops at "to whatever your environment designates as canonical."
-# This is passed **as a `%s` argument** into a path that assembles raw JSON with printf, so it
-# must not contain `"`, `\`, or a newline (the argument is not reinterpreted as a format string,
-# so `%` is fine). The self-check enforces the character constraint mechanically.
-REIN_HANDOFF_WRITING_RULES="How to write the handoff document (keep these 5 rules): (1) Under Where things stand, write where the working memory for each piece of work in progress lives (all of them if several run in parallel; the details live there, not here). (2) Where things stand gets overwritten, not appended to (don't record finished history, settled decisions, analysis conclusions, or a work log). (3) For each thing you're about to write, first decide where its canonical source lives. If a destination for it already exists, just point to it -- don't also summarize it here. (4) Don't add or remove sections (a handover request rejects either kind of deviation from the section structure). (5) Under Standing decisions, keep only time-limited ones; move permanent decisions to whatever your environment designates as canonical."
+# The agent that writes the handoff document (`agents/handoff-writer.md`, called by its
+# plugin-qualified name). **How to write the document lives only in that definition** -- the
+# advisory, the handover trigger, the stop-block text, and the template all name this writer and
+# carry none of its rules. The session that has to hand over is under pressure to finish cheaply
+# (left to write the document itself, it skipped checking the previous version's lines), so the
+# writing goes to a fresh subagent whose only deliverable is the document.
+# The name is `<plugin name>:<agent name>`; the self-check pins it against the plugin manifest
+# and the definition's frontmatter, so a rename on one side can't leave every text naming an
+# agent that doesn't exist.
+REIN_HANDOFF_WRITER_AGENT="rein:handoff-writer"
+REIN_HANDOFF_WRITER_RELPATH="agents/handoff-writer.md"
+# The handoff document's template (relative to the repository root). `rein init` lays it down,
+# and the writer reads it to write each version afresh -- both read this one file, so the
+# template has exactly one copy.
+REIN_HANDOFF_TEMPLATE_RELPATH="templates/handoff.md"
 # The layout under a lineage relocated with `--root` (relative to the root). The side that
 # assembles it (bin/rein's --root) and the side that works it back out (the managed-marker
 # consistency check) look at **the same constant** -- if only one changes, hooks on a
@@ -758,12 +752,19 @@ rein_handoff_file_ok() {
 # around, an added section could slip past only the template's own check).
 # The spelling and order are taken straight from the template's headings (no separate vocabulary
 # is invented here).
+# The one section a hook writes into by name (a late input arriving after the handover request
+# goes to its end), so that name comes from this list too.
+REIN_HANDOFF_IN_FLIGHT_SECTION="In flight at handover"
 REIN_HANDOFF_SECTIONS=(
   "Where things stand"
   "Next steps"
-  "In flight at handover"
+  "$REIN_HANDOFF_IN_FLIGHT_SECTION"
   "Standing decisions"
 )
+# The fixed line a hook puts in front of a late input it adds to the handoff document. The
+# writer's definition names this same line (it reads such a block as material, not as a line to
+# carry over), so the self-check pins the two against each other.
+REIN_HANDOFF_LATE_INPUT_LINE="Arrived after the handoff writer finished (verbatim):"
 
 # Whether the handoff document matches the template's section structure -- **none of the
 # template's sections are missing, and no `##` heading absent from the template has been
@@ -794,13 +795,21 @@ REIN_HANDOFF_SECTION_ERROR=""
 # **Just the substance of the reason** (used by the status view and doctor to embed in one line
 # -- no long explanation attached).
 REIN_HANDOFF_SECTION_DETAIL=""
+# Every heading counted and its line number, in file order (two parallel arrays): the hook that
+# adds a late input to the end of one section finds where that section ends from **this same
+# count**, so a `##` inside a fence is never taken for the next section there either.
+REIN_HANDOFF_HEADING_NAMES=()
+REIN_HANDOFF_HEADING_LINES=()
 rein_handoff_sections_ok() {
   local path="$1" line body rest heading want known missing="" extra="" detail=""
-  local mark run fence=0 fence_mark="" fence_len=0
+  local mark run fence=0 fence_mark="" fence_len=0 lineno=0
   local seen_headings=()
   REIN_HANDOFF_SECTION_ERROR=""
   REIN_HANDOFF_SECTION_DETAIL=""
+  REIN_HANDOFF_HEADING_NAMES=()
+  REIN_HANDOFF_HEADING_LINES=()
   while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
     # Only fence detection strips leading whitespace (headings are left alone -- if an indented
     # `##` started counting as a section, a heading inside a bullet list would turn into an
     # "extra section").
@@ -855,7 +864,9 @@ rein_handoff_sections_ok() {
     done
     [ "$known" -eq 1 ] || extra="${extra}${extra:+, }\"## ${heading}\""
     seen_headings[${#seen_headings[@]}]="$heading"
+    REIN_HANDOFF_HEADING_LINES[${#REIN_HANDOFF_HEADING_LINES[@]}]="$lineno"
   done <"$path"
+  REIN_HANDOFF_HEADING_NAMES=(${seen_headings[@]+"${seen_headings[@]}"})
   # A never-closed fence means the way of counting sections itself never completed --
   # **kept separate from "missing"** (mixing them would tell the user to "add" headings that
   # are already present in the file).
@@ -875,8 +886,46 @@ rein_handoff_sections_ok() {
   [ -n "$missing" ] && detail="missing headings: ${missing}"
   [ -n "$extra" ] && detail="${detail}${detail:+ / }headings not in the template: ${extra}"
   REIN_HANDOFF_SECTION_DETAIL="$detail"
-  REIN_HANDOFF_SECTION_ERROR="the handoff document's section structure doesn't match the template (${detail}): ${path}. There are only the ${#REIN_HANDOFF_SECTIONS[@]} sections the template defines (add any missing heading, and move an extra heading's content out before deleting it). Permanent rules, procedures, and knowledge don't belong in this document -- write them to whatever your environment designates as canonical instead. Leaving them here means they get copied forward at every handover and never go away without someone removing them by hand"
+  REIN_HANDOFF_SECTION_ERROR="the handoff document's section structure doesn't match the template (${detail}): ${path}. There are only the ${#REIN_HANDOFF_SECTIONS[@]} sections the template defines. Launch the handoff writer again (see the leaving side of /rein:handoff) and retry -- it writes the whole document afresh from the template; don't fix the document yourself"
   return 1
+}
+
+# The instruction to launch the handoff writer, with the prompt to pass it
+# (REIN_HANDOFF_WRITER_TEXT). **This one function is the only place that builds it**: the hooks'
+# 3 firing points and `rein status` (what a session handing over by hand uses) all print what it
+# builds, so the two routes can never hand the writer different materials.
+# **Every location in the prompt is a real value** -- the session that reads this doesn't know
+# its own transcript's path, and a placeholder would leave it to guess one. The template is
+# resolved from this checkout, the same file `rein init` copies. Only a lineage that set
+# `handoff_path` explicitly empty gets a placeholder, with the same replacement caveat the
+# stop-block text uses.
+# **The writer runs in the foreground, and the session waits for its report as the tool's
+# result**: launched in the background, the report reached the session after it had already
+# requested the handover, and what the report said was lost with the predecessor. The text names
+# the tool's own argument (`run_in_background` false): told only "in the foreground", a session
+# passed no such argument and the Agent tool launched the writer in the background anyway.
+# **The three ways a writer can stop without a report are told apart**, because each needs a
+# different move: a session started before rein was updated keeps the agent list it started
+# with, so launching again can't help; a writer the user stopped must not be launched again
+# against their wish; any other stop is retried once. None of them lets the session write the
+# document itself -- the writer exists because a session pressed to hand over, given the writing
+# steps itself, carried stale lines forward.
+# $1=the handoff document's path (empty for a lineage that set it explicitly empty), $2=the
+# predecessor's transcript path.
+REIN_HANDOFF_WRITER_TEXT=""
+rein_handoff_writer_text() {
+  local handoff="<absolute path to the handoff document>" caveat="" prompt
+  local transcript="(unknown -- no transcript path reached rein)"
+  if [ -n "$1" ]; then
+    handoff="$(rein_shell_quote "$1")"
+  else
+    caveat=$'(Replace `<absolute path to the handoff document>` in the prompt with the absolute path of the handoff document.)\n\n'
+  fi
+  [ -z "$2" ] || transcript="$(rein_shell_quote "$2")"
+  printf -v prompt 'Handoff document: %s. Template: %s. Predecessor transcript: %s.' \
+    "$handoff" "$(rein_shell_quote "$REIN_REPO_ROOT/$REIN_HANDOFF_TEMPLATE_RELPATH")" "$transcript"
+  printf -v REIN_HANDOFF_WRITER_TEXT 'To launch the handoff writer, call the Agent tool with subagent_type "%s" and run_in_background set to false (left out, the writer runs in the background), and pass the text below as its prompt, exactly as-is -- add nothing of your own (the writer reads this session'"'"'s transcript itself). Wait for its report to come back as the tool'"'"'s result before you do anything else:\n\n%s\n\nIf the writer stops without a report, don'"'"'t write the document yourself:\n- If the Agent tool says there is no agent type by that name, this session started before rein was updated, or rein'"'"'s agent isn'"'"'t loaded into it: ask the user to restart this session, and don'"'"'t run the handover request.\n- If the user stopped the writer, don'"'"'t launch it again: ask the user what to do.\n- Otherwise, launch it once more with the same prompt. If it stops without a report a second time, tell the user, and don'"'"'t run the handover request.\n\n%s' \
+    "$REIN_HANDOFF_WRITER_AGENT" "$prompt" "$caveat"
 }
 
 # The records location matching a runtime directory (used by cross-lineage scans -- `status
