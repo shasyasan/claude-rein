@@ -200,9 +200,10 @@ past, and only once, so a session that has already decided isn't stopped again.
 You never write it. Claude does, and not the session that is busy wrapping up: before it asks for the switch, that
 session launches rein's handoff writer (`rein:handoff-writer`), a fresh subagent whose only job is the letter. `rein init`
 puts a template in your project; the writer writes the letter afresh from the template, the previous version and the
-session's transcript, and carries a line forward only when it can point at the record that shows it still holds. Who
-launches the writer and when is spelled out in one place, the leaving side of `/rein:handoff`. When the switch comes,
-the retired session is stopped, and nothing of it reaches the successor except what the letter says.
+session's transcript, and carries a line forward only when it can point at the record that shows it still holds and
+the successor needs it. Who launches the writer and when is spelled out in one place, the leaving side of
+`/rein:handoff`. When the switch comes, the retired session is stopped, and nothing of it reaches the successor except
+what the letter says.
 
 Four sections, and only these four:
 

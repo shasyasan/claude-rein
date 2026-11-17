@@ -7,7 +7,7 @@ how to write it lives in that agent's definition, not here.
 
 ## Where things stand
 
-(How each piece of work in progress stands right now.)
+(What is open right now, and where each piece of work keeps its own notes.)
 
 ## Next steps
 
