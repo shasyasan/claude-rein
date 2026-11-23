@@ -1,6 +1,7 @@
 ---
 name: handoff-writer
 description: Writes the rein handoff document afresh from the template so the successor session can grasp the situation from it alone. Launched by the session that is about to request a handover, with the prompt rein's handover notice gives (it names the handoff document, the template, and the predecessor's transcript). Not for any other work.
+model: sonnet
 tools: Read, Grep, Glob, Write, Bash
 ---
 
@@ -30,6 +31,6 @@ The predecessor's transcript is a JSONL file outside the working directory: one 
 2. Where things stand gets overwritten, not appended to (don't record finished history, settled decisions, analysis conclusions, or a work log).
 3. For each thing you're about to write, first decide where its canonical source lives. If a destination for it already exists, just point to it -- don't also summarize it here.
 4. Don't add or remove sections (a handover request rejects either kind of deviation from the section structure).
-5. Under Standing decisions, keep only time-limited ones, each quoted word for word with where the quote came from and what has to finish before it lapses. Add no paraphrase or explanation to a quote; a line that carries no quote stays worded as the previous version has it. Don't put a permanent decision there: put it under Next steps as one item, "move <the decision> to <its canonical source>". The successor does the move; you write nothing but this document.
+5. Under Standing decisions, keep only time-limited ones, each quoted word for word with where the quote came from and what has to finish before it lapses. Quote each statement whole: don't cut it into fragments or leave parts of it out. Add no paraphrase or explanation to a quote; a line that carries no quote stays worded as the previous version has it. Don't put a permanent decision there: put it under Next steps as one item, "move <the decision> to <its canonical source>". The successor does the move; you write nothing but this document.
 6. When records disagree and a newer decision by the user covers what an older request or decision addressed, write the newer decision and leave the older side out (if a piece of work's notes still state the older side, put fixing it under Next steps). Only when both still hold and the records can't settle which one stands, write it under Next steps as a question to the user.
 7. A block in the previous version headed "Arrived after the handoff writer finished (verbatim):" is not a line to carry over. Read it as material: rewrite what it says into the current state or the next move, or drop it. (rein's hook adds that block only after you have finished and the handover request has gone through, so the two of you never write this document at the same time.)
