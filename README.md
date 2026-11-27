@@ -217,17 +217,25 @@ Four sections, and only these four:
 - **Where things stand.** What is open right now, and where each piece of work keeps its own notes. Not what got
   finished: by the time anyone reads this, that's gone.
 - **Next steps.** What the successor does next.
-- **In flight at handover.** The subagents and jobs that were running. They die with the session, so the successor knows
-  what to restart. A message that reaches the retiring session after it asked for the switch, and that isn't you
+- **In flight at handover.** Work the retiring session started whose report or output hadn't come back when the letter
+  was written: a subagent, a background command, a plugin's delegation. Each one says where its result lands, what shows
+  it finished, and what to do if it didn't, so the successor knows what to restart. A message that reaches the retiring session after it asked for the switch, and that isn't you
   talking (a subagent's report, another session's message), is added here verbatim by rein, so it isn't lost with that
   session.
-- **Standing decisions.** Rulings that still bind the work being handed over, quoted, each one naming what has to finish
-  before it lapses.
+- **Standing decisions.** Your time-limited rulings that bind more than one piece of work, or how the session proceeds,
+  quoted, each one naming what has to finish before it lapses. A ruling that binds one piece of work belongs in that
+  work's notes.
+
+Why four and not fewer: a running job and a time-limited ruling have no other place in the letter, so with only the
+first two sections they get written there, where they don't belong. Next steps stays even when each piece of work keeps
+its next step in its own notes: you may run rein with no such notes, and when one session holds several pieces of work,
+which one comes next has nowhere else to go.
 
 **A handover is refused if a section is missing or a new one has been added.** A section, once in, gets copied forward
 at every handover and never leaves until someone deletes it by hand. The letter is a working record, not a permanent
-one: it carries the work across the switch and no further. A permanent decision goes under Next steps as one item, moving
-it to wherever your project keeps such things, and the successor does the move.
+one: it carries the work across the switch and no further. A permanent decision stays out of the letter: the writer lists
+it in its report, and the session that launched the writer puts it wherever your project keeps such things before it
+asks for the switch.
 
 ## Update
 

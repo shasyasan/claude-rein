@@ -15,8 +15,8 @@ how to write it lives in that agent's definition, not here.
 
 ## In flight at handover
 
-(The subagents and jobs still running at the handover, which die with this session.)
+(Work the predecessor started whose report or output had not come back when this was written.)
 
 ## Standing decisions
 
-(Time-limited decisions that bind the work being handed over.)
+(Time-limited decisions that bind more than one piece of work or how the session proceeds.)
