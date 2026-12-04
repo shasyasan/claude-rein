@@ -178,6 +178,16 @@ over. Move them together: raise them to run a session closer to full, lower them
 switch costs a document to write and a document to read, so set them too low and the sessions spend their time
 introducing themselves to each other.
 
+**Both are percentages of the model's context window** (`context_window_size` in the usage record), not of the
+auto-compact window. On a model with a 1M-token window, the defaults fall at 300K and 400K tokens. rein doesn't follow
+the auto-compact window, so in sessions where you've made it smaller than the model's window (the default `auto`
+included), lower both to fit it. Lower `threshold_notice` first, since it can't be set above `threshold_handover`:
+
+```sh
+rein config set threshold_notice <percent>
+rein config set threshold_handover <percent>
+```
+
 <details>
 <summary>Why there are two of them</summary>
 

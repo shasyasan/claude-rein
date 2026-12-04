@@ -352,6 +352,37 @@ REIN_HOOK_RUNNER_RELPATH="scripts/rein-hook.sh"
 # side's settings). The installation instructions and diagnostics look at the same one path, so
 # where the user was told to point and where the check looks never diverge.
 REIN_STATUSLINE_RELPATH="scripts/rein-statusline.sh"
+# The usage record's contract as jq (the spec is docs/spec/usage-state.md): which records can be
+# read, and the figure compared against threshold_notice and threshold_handover (the config
+# layer's known-keys table defines those two keys against this figure).
+# Every jq that judges a record or computes the figure -- the bundled writer, the hook's
+# authoritative read, and doctor -- prefixes this one string. Written separately, the three
+# conditions had already drifted (only the writer rejected NaN and infinities), and a record the
+# writer places but the hook or doctor rejects leaves a writer that is alive while monitoring
+# stops. The hook's bash fast path never spawns jq, so it stays separate; its rounding selftests
+# keep it equal to rein_usage_figure.
+# Every definition takes the value at `context_window` as its input. A reason code never holds
+# a newline (the writer prints it on one line ahead of user data), and a field's code spells its
+# `_` as `-`.
+# shellcheck disable=SC2016  # jq program body (do not let the shell expand it)
+REIN_USAGE_JQ_DEFS='
+def rein_usage_field_reject($k):
+  (if type == "object" then . else {} end) as $cw
+  | ($k | gsub("_"; "-")) as $code
+  | if ($cw | has($k) | not) or $cw[$k] == null then "no-" + $code
+    elif ($cw[$k] | type) != "number" then $code + "-type:" + ($cw[$k] | type)
+    elif ($cw[$k] | isnan) or ($cw[$k] | isinfinite) then $code + "-nonfinite"
+    elif (if $k == "context_window_size" then $cw[$k] <= 0 else $cw[$k] < 0 end) then
+      $code + "-range:" + ($cw[$k] | tostring)
+    else "" end;
+def rein_usage_reject:
+  if . == null then "no-context-window"
+  elif type != "object" then "context-window-type:" + type
+  else rein_usage_field_reject("total_input_tokens") as $t
+    | if $t != "" then $t else rein_usage_field_reject("context_window_size") end
+  end;
+def rein_usage_figure: .total_input_tokens * 100 / .context_window_size | round;
+'
 # The CLI binary the user invokes. **The name embedded in a one-line instruction** is used by
 # every layer so the instruction still runs on a machine without rein on PATH (the CLI itself
 # uses `cli_rein_cmd`, which switches to the short name when "the rein on PATH is this same

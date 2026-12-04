@@ -141,8 +141,8 @@ handoff_fresh_window_sec|HANDOFF_FRESH_WINDOW_SEC|nonneg-int|0|600|nonnegative i
 seat_wait_timeout_sec|SEAT_WAIT_TIMEOUT_SEC|nonneg-int|0|0|nonnegative integer, seconds|cap on how long the attach loop waits for the current pointer to change
 seat_attach_retry_max|SEAT_ATTACH_RETRY_MAX|nonneg-int|0|3|nonnegative integer, count|how many times the attach loop retries a failed attach
 seat_heartbeat_max_age_sec|SEAT_HEARTBEAT_MAX_AGE_SEC|nonneg-int|0|60|nonnegative integer, seconds|cutoff past which the attach loop treats the watcher's heartbeat as stale
-threshold_notice|THRESHOLD_NOTICE|percent|0|30|0-100, percent usage|usage percentage at which advisories (usage injections) start
-threshold_handover|THRESHOLD_HANDOVER|percent|0|40|0-100, percent usage|usage percentage at which the threshold trips: blocking the end of a turn and forcing a handover
+threshold_notice|THRESHOLD_NOTICE|percent|0|30|0-100, percent of the model's context window|usage (total_input_tokens as a percent of the model's context window, context_window_size -- not of the auto-compact window) at which advisories (usage injections) start
+threshold_handover|THRESHOLD_HANDOVER|percent|0|40|0-100, percent of the model's context window|usage (total_input_tokens as a percent of the model's context window, context_window_size -- not of the auto-compact window) at which the threshold trips: blocking the end of a turn and forcing a handover
 notice_cooldown_sec|NOTICE_COOLDOWN_SEC|pos-int|0|1800|positive integer, seconds|cooldown that keeps the same advisory from repeating
 usage_stale_sec|USAGE_STALE_SEC|pos-int|0|1800|positive integer, seconds|cutoff past which the usage record is treated as stale
 snooze_max_sec|SNOOZE_MAX_SEC|pos-int|0|3600|positive integer, seconds|cap on the duration a snooze accepts

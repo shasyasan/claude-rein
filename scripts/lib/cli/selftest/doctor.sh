@@ -691,7 +691,7 @@ st_section_doctor() {
     "the bundled usage writer actually runs"
   # A different writer is still **OK if it writes to the contract** (never keeps warning about
   # a setup that is actually working correctly).
-  printf '{"at":"%s","session_id":"sess-writer","context_window":{"used_percentage":11}}\n' \
+  printf '{"at":"%s","session_id":"sess-writer","context_window":{"total_input_tokens":110000,"context_window_size":1000000}}\n' \
     "$(rein_iso_now)" >"$home4/usage/sess-writer.json"
   st_run_env --root "$root4" --cwd "$proj4" doctor
   if st_expect_status "still 0 with a contract-matching different writer" 0; then
@@ -814,7 +814,7 @@ st_section_doctor() {
 #!/bin/sh
 printf 'Model 1%%\n'
 mkdir -p "$REIN_USAGE_STATE_DIR" || exit 1
-printf '{"at":"2026-01-01T00:00:00Z","session_id":"rein-doctor-smoke","context_window":{"used_percentage":1}}\n' \
+printf '{"at":"2026-01-01T00:00:00Z","session_id":"rein-doctor-smoke","context_window":{"total_input_tokens":10000,"context_window_size":1000000,"used_percentage":1}}\n' \
   >"$REIN_USAGE_STATE_DIR/rein-doctor-smoke.json"
 SMOKE
   chmod +x "$smoke_writer"
@@ -858,13 +858,13 @@ SMOKE
   st_expect_contains "a writer that places no record becomes a FAIL line" \
     "FAIL the registered bundled usage writer never places a record"
   st_expect_contains "a writer that places no record is counted as FAIL" "fail=1"
-  # (c) A shape that places a record but violates the contract (the reader folds
-  # used_percentage as a number).
+  # (c) A shape that places a record but violates the contract (the reader reads
+  # total_input_tokens and context_window_size as numbers).
   cat >"$smoke_writer" <<'SMOKE'
 #!/bin/sh
 printf 'Model 1%%\n'
 mkdir -p "$REIN_USAGE_STATE_DIR" || exit 1
-printf '{"at":"2026-01-01T00:00:00Z","session_id":"rein-doctor-smoke","context_window":{"used_percentage":"20"}}\n' \
+printf '{"at":"2026-01-01T00:00:00Z","session_id":"rein-doctor-smoke","context_window":{"total_input_tokens":"20","context_window_size":1000000,"used_percentage":1}}\n' \
   >"$REIN_USAGE_STATE_DIR/rein-doctor-smoke.json"
 SMOKE
   chmod +x "$smoke_writer"
@@ -894,28 +894,39 @@ SMOKE
   st_run_env --root "$root4" --cwd "$proj4" doctor
   st_expect_contains "says so when no record exists yet" "WARN no usage record exists yet"
   usage_state="$home4/usage/sess-doctor.json"
-  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"used_percentage":12.5}}\n' \
+  # used_percentage is not part of the contract (the reader never compares it), so a record
+  # without it is still OK.
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"total_input_tokens":125000,"context_window_size":1000000}}\n' \
     "$(rein_iso_now)" >"$usage_state"
   st_run_env --root "$root4" --cwd "$proj4" doctor
   if st_expect_status "0 for a contract-matching record" 0; then
     st_expect_contains "calls a contract-matching record OK" "OK   the usage record matches the contract"
   fi
-  # A record with no used_percentage is FAIL (the shape the "only checks the location exists"
-  # form was letting through).
-  printf '{"at":"%s","session_id":"sess-doctor","context_window":{}}\n' \
+  # A record missing either field the reader computes from is FAIL (the shape the "only checks
+  # the location exists" form was letting through).
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"context_window_size":1000000,"used_percentage":12}}\n' \
     "$(rein_iso_now)" >"$usage_state"
   st_run_env --root "$root4" --cwd "$proj4" doctor
-  st_expect_reject "fails a record with no used_percentage" 1 "has no context_window.used_percentage"
+  st_expect_reject "fails a record with no total_input_tokens" 1 "has no context_window.total_input_tokens"
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"total_input_tokens":120000,"used_percentage":12}}\n' \
+    "$(rein_iso_now)" >"$usage_state"
+  st_run_env --root "$root4" --cwd "$proj4" doctor
+  st_expect_reject "fails a record with no context_window_size" 1 "has no context_window.context_window_size"
   # **A type mismatch** is also FAIL (`jq -r` prints the string "20" the same as 20, so a
-  # digit-shape check alone lets it through unnoticed. The reader folds it as a number, so
+  # digit-shape check alone lets it through unnoticed. The reader reads it as a number, so
   # letting it through leaves doctor all green while handovers just don't happen).
-  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"used_percentage":"20"}}\n' \
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"total_input_tokens":"20","context_window_size":1000000}}\n' \
     "$(rein_iso_now)" >"$usage_state"
   st_run_env --root "$root4" --cwd "$proj4" doctor
-  st_expect_reject "fails a string-typed used_percentage" 1 "is not numeric (type string"
+  st_expect_reject "fails a string-typed total_input_tokens" 1 "total_input_tokens in the usage record is not numeric (type string"
+  # A window size of 0 cannot be divided by, so the reader cannot read it either.
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"total_input_tokens":120000,"context_window_size":0}}\n' \
+    "$(rein_iso_now)" >"$usage_state"
+  st_run_env --root "$root4" --cwd "$proj4" doctor
+  st_expect_reject "fails a context_window_size of 0" 1 "context_window_size in the usage record is out of range"
   # A time format outside the contract is also FAIL (the freshness judgment itself can't even
   # get off the ground).
-  printf '{"at":"2026/08/20 04:12:33","session_id":"sess-doctor","context_window":{"used_percentage":12}}\n' \
+  printf '{"at":"2026/08/20 04:12:33","session_id":"sess-doctor","context_window":{"total_input_tokens":120000,"context_window_size":1000000}}\n' \
     >"$usage_state"
   st_run_env --root "$root4" --cwd "$proj4" doctor
   st_expect_reject "fails a time format outside the contract" 1 "does not match the required time format"
@@ -925,7 +936,7 @@ SMOKE
   st_expect_reject "fails an unreadable record" 1 "cannot be interpreted as JSON"
   # An old record is WARN (whether the writer stopped, or that session was just closed, can't
   # be told apart from outside).
-  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"used_percentage":12}}\n' \
+  printf '{"at":"%s","session_id":"sess-doctor","context_window":{"total_input_tokens":120000,"context_window_size":1000000}}\n' \
     "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 100000))" +%Y-%m-%dT%H:%M:%SZ)" >"$usage_state"
   st_run_env --root "$root4" --cwd "$proj4" doctor
   if st_expect_status "an old record doesn't fail" 0; then

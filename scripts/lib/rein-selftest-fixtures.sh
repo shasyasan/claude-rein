@@ -1256,35 +1256,39 @@ rein_st_write_marketplaces() {
 }
 
 # A fixture for the usage state (the writer is the statusline -- rein only reads it).
-# used_percentage is embedded as a raw JSON literal (there's a check that passes a non-numeric
-# value through). The 4th argument is the timestamp the writer records (default: now). Freshness
-# is decided by **this value**, so a case that wants a stale state passes a past timestamp here
-# (no need to touch mtime).
+# Arguments: <dir> <session_id> <total_input_tokens> [at] [context_window_size] [used_percentage].
+# The three context_window values are embedded as raw JSON literals (there are checks that pass
+# a non-numeric value through). context_window_size defaults to a 1M model window.
+# used_percentage defaults to 0, so in every check that rings, a hook that compared
+# used_percentage instead of the tokens would stay silent and fail it.
+# `at` is the timestamp the writer records (default: now). Freshness is decided by **this
+# value**, so a case that wants a stale state passes a past timestamp here (no need to touch
+# mtime).
 rein_st_write_usage() {
-  local dir="$1" session_id="$2" pct="$3" at="${4:-}"
+  local dir="$1" session_id="$2" tokens="$3" at="${4:-}" size="${5:-1000000}" pct="${6:-0}"
   [ -n "$at" ] || at="$(rein_iso_now)"
   mkdir -p "$dir"
-  printf '{"at":"%s","session_id":"%s","cwd":"/tmp","context_window":{"total_input_tokens":1,"context_window_size":1000000,"used_percentage":%s}}\n' \
-    "$at" "$session_id" "$pct" >"$dir/$session_id.json"
+  printf '{"at":"%s","session_id":"%s","cwd":"/tmp","context_window":{"total_input_tokens":%s,"context_window_size":%s,"used_percentage":%s}}\n' \
+    "$at" "$session_id" "$tokens" "$size" "$pct" >"$dir/$session_id.json"
 }
 
 # The shape where the writer puts a space after `: ` (equivalent JSON). Checks that the fast
 # path can read this shape too.
 rein_st_write_usage_spaced() {
-  local dir="$1" session_id="$2" pct="$3" at="${4:-}"
+  local dir="$1" session_id="$2" tokens="$3" at="${4:-}"
   [ -n "$at" ] || at="$(rein_iso_now)"
   mkdir -p "$dir"
-  printf '{"at": "%s", "session_id": "%s", "context_window": {"used_percentage": %s}}\n' \
-    "$at" "$session_id" "$pct" >"$dir/$session_id.json"
+  printf '{"at": "%s", "session_id": "%s", "context_window": {"total_input_tokens": %s, "context_window_size": 1000000, "used_percentage": 0}}\n' \
+    "$at" "$session_id" "$tokens" >"$dir/$session_id.json"
 }
 
 # The shape where the writer records no timestamp (a state with no `at`). The path where
 # the freshness check falls back to mtime can only be exercised through this fixture.
 rein_st_write_usage_without_at() {
-  local dir="$1" session_id="$2" pct="$3"
+  local dir="$1" session_id="$2" tokens="$3"
   mkdir -p "$dir"
-  printf '{"session_id":"%s","cwd":"/tmp","context_window":{"used_percentage":%s}}\n' \
-    "$session_id" "$pct" >"$dir/$session_id.json"
+  printf '{"session_id":"%s","cwd":"/tmp","context_window":{"total_input_tokens":%s,"context_window_size":1000000,"used_percentage":0}}\n' \
+    "$session_id" "$tokens" >"$dir/$session_id.json"
 }
 
 # The shape of an injection that reached the transcript (the attachment line the harness writes

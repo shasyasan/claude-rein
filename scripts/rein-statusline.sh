@@ -10,9 +10,9 @@
 # Why the display is always printed in full before writing: so a write failure or delay never
 # drags down the user's own screen (the status bar).
 #
-# Why `context_window` is carried whole: the reader (hooks) only looks at `used_percentage`,
-# but thinning the raw data out would make it impossible to read back later from a different
-# angle (remaining tokens, window size).
+# Why `context_window` is carried whole: the reader (hooks) only looks at `total_input_tokens`
+# and `context_window_size`, but thinning the raw data out would make it impossible to read
+# back later from a different angle.
 #
 # Why this never writes state with no `context_window` in the payload: a record with no usage
 # value in it would leave the reader unable to tell a live writer whose value can't be read
@@ -78,13 +78,19 @@ statusline_fail() {
 # to empty, letting `false` reach the type check still as `boolean`.
 # The record is assembled as one-line JSON (`tojson`) -- the reader reads it as one line so it
 # never grabs a write in progress.
-# **The condition for assembling a record is that `context_window.used_percentage` matches the
-# spec (a number, 0-100, decimals allowed -- docs/spec/usage-state.md)**. Checking type alone
+# **The condition for assembling a record is that the two fields the reader computes from match
+# the spec (docs/spec/usage-state.md): `context_window.total_input_tokens` a number of 0 or
+# more, and `context_window.context_window_size` a number above 0.** `used_percentage` is not
+# part of it -- the reader never compares it (from Claude Code 2.1.336 on it is measured against
+# the auto-compact window), so a payload where it is null is still written. Checking type alone
 # lets `NaN` and `1e400` sail through as the number type (turning into `null` / `1E+400` under
 # `tojson`), breaking the very point of rejecting the string `"20"` at the same gate. Since the
-# reader folds this value as a number, a record that's out of range or non-finite would leave
+# reader reads these values as numbers, a record that's out of range or non-finite would leave
 # a writer that is alive but whose value can't be read -- so this fails right here instead.
-# The reject code is kept to **alphanumerics only** on the jq side.
+# The display shows the same figure the reader compares (the tokens as a rounded percentage of
+# the window), so the status bar and the thresholds read on one scale.
+# The condition and the figure both come from REIN_USAGE_JQ_DEFS (lib/rein-common.sh), the one
+# definition the hook and doctor read records through too.
 STATUSLINE_SESSION_ID=""
 STATUSLINE_CWD=""
 STATUSLINE_MODEL=""
@@ -99,7 +105,7 @@ statusline_parse() {
   STATUSLINE_PCT=""
   STATUSLINE_RECORD=""
   STATUSLINE_REJECT=""
-  out="$(printf '%s' "$input" | jq -r '
+  out="$(printf '%s' "$input" | jq -r "$REIN_USAGE_JQ_DEFS"'
     (now | gmtime | strftime("%Y-%m-%dT%H:%M:%SZ")) as $at
     | ([{k: "session_id", typed: true,
          v: (if has("session_id") and .session_id != null then .session_id else "" end)},
@@ -116,22 +122,14 @@ statusline_parse() {
        elif $bad_lf != "" then "field-newline:" + $bad_lf
        else "" end) as $bad
     | (if $bad != "" then $bad
-       else ((.context_window? // null) as $cw
-         | if $cw == null then "no-context-window"
-           elif ($cw | type) != "object" then "context-window-type:" + ($cw | type)
-           elif (($cw.used_percentage? // null) == null) then "no-used-percentage"
-           elif (($cw.used_percentage | type) != "number") then
-             "used-percentage-type:" + ($cw.used_percentage | type)
-           elif (($cw.used_percentage | isnan) or ($cw.used_percentage | isinfinite)) then
-             "used-percentage-nonfinite"
-           elif ($cw.used_percentage < 0 or $cw.used_percentage > 100) then
-             "used-percentage-range:" + ($cw.used_percentage | tostring)
-           else "" end)
+       else ((.context_window? // null) | rein_usage_reject)
        end) as $reject
     | (if $bad == "" then ($f | map(.v)) else ["", "", ""] end) as $v
     | [ $reject,
         $v[0], $v[1], $v[2],
-        (if $reject == "" then (.context_window.used_percentage | floor | tostring) else "" end),
+        (if $reject == "" then
+          (.context_window | rein_usage_figure | tostring)
+         else "" end),
         (if $reject == "" then
           ({ at: $at, session_id: $v[0] }
            + (if $v[1] == "" then {} else { cwd: $v[1] } end)
@@ -152,6 +150,11 @@ EOF
   return 0
 }
 
+# The reject code's field part (`total-input-tokens`) back to the payload's key.
+statusline_reject_field() {
+  printf '%s' "${1//-/_}"
+}
+
 # The reason a record couldn't be assembled (code -> one line the user reads). The text goes
 # straight into the printf format string.
 statusline_reject_reason() {
@@ -163,19 +166,25 @@ statusline_reject_reason() {
       printf 'context_window in the payload is not an object (type %s)' \
         "${STATUSLINE_REJECT#context-window-type:}"
       ;;
-    no-used-percentage)
-      printf 'context_window in the payload has no used_percentage (usage cannot be read, so no state will be written)'
+    no-total-input-tokens | no-context-window-size)
+      printf 'context_window in the payload has no %s (usage cannot be read, so no state will be written)' \
+        "$(statusline_reject_field "${STATUSLINE_REJECT#no-}")"
       ;;
-    used-percentage-type:*)
-      printf 'context_window.used_percentage in the payload is not a number (type %s; the reader folds it as a number, so a record of this shape is never placed)' \
-        "${STATUSLINE_REJECT#used-percentage-type:}"
+    total-input-tokens-type:* | context-window-size-type:*)
+      printf 'context_window.%s in the payload is not a number (type %s; the reader reads it as a number, so a record of this shape is never placed)' \
+        "$(statusline_reject_field "${STATUSLINE_REJECT%%-type:*}")" "${STATUSLINE_REJECT#*-type:}"
       ;;
-    used-percentage-nonfinite)
-      printf 'context_window.used_percentage in the payload is not a finite number (NaN or infinite; the reader folds it as a number, so a record of this shape is never placed)'
+    total-input-tokens-nonfinite | context-window-size-nonfinite)
+      printf 'context_window.%s in the payload is not a finite number (NaN or infinite; the reader reads it as a number, so a record of this shape is never placed)' \
+        "$(statusline_reject_field "${STATUSLINE_REJECT%-nonfinite}")"
       ;;
-    used-percentage-range:*)
-      printf 'context_window.used_percentage in the payload is outside 0-100 (%s; the spec allows 0-100 with decimals)' \
-        "${STATUSLINE_REJECT#used-percentage-range:}"
+    total-input-tokens-range:*)
+      printf 'context_window.total_input_tokens in the payload is below 0 (%s; the spec allows 0 or more)' \
+        "${STATUSLINE_REJECT#*-range:}"
+      ;;
+    context-window-size-range:*)
+      printf 'context_window.context_window_size in the payload is not above 0 (%s; the spec allows only a number above 0)' \
+        "${STATUSLINE_REJECT#*-range:}"
       ;;
     field-newline:*)
       printf 'field %s in the payload cannot contain a newline (it would break the value boundaries, shifting a later value into the wrong slot)' \
@@ -388,7 +397,7 @@ statusline_main() {
 # Never touches real config or real state -- measures using only a temp directory and an
 # isolated config layer.
 selftest() {
-  local pass=0 fail=0 tmp proj state content lines pct bad_pct good_pct sid nr_proj
+  local pass=0 fail=0 tmp proj state content lines pct label members reason good sid nr_proj
   local nr_home nr_roots nr_default_proj
   local mk_proj mk_state mk_runtime mk_key mk_forged_key
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/rein-statusline-selftest.XXXXXX")" || {
@@ -438,7 +447,9 @@ selftest() {
   st_allow_project_config
 
   # The accepting side: a payload matching the contract.
-  st_run "$(printf '{"session_id":"sess-1","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":20.4,"context_window_size":1000000,"total_input_tokens":204000}}' "$proj")"
+  # The shape Claude Code 2.1.336 writes on a 400K auto-compact window: used_percentage (51) is
+  # against that window, while the figure the reader compares is 204K of the 1M model window.
+  st_run "$(printf '{"session_id":"sess-1","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":51,"context_window_size":1000000,"total_input_tokens":204000}}' "$proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else
@@ -446,7 +457,7 @@ selftest() {
   fi
   case "$ST_OUT" in
     *"TestModel 20%"*) st_ok ;;
-    *) st_fail "shows usage on the status bar" "$ST_OUT" ;;
+    *) st_fail "shows the figure the reader compares on the status bar, not used_percentage" "$ST_OUT" ;;
   esac
   # The location is the project config's effective value (writes to the default location if
   # this never went through the config layer).
@@ -463,12 +474,13 @@ selftest() {
   else
     st_fail "state is one line of JSON" "line count=${lines}"
   fi
-  # The contract's keys (the reader only looks at .context_window.used_percentage and at).
+  # The contract's keys (the reader only looks at total_input_tokens, context_window_size, and
+  # at). used_percentage is carried as it came, never replaced by the figure shown.
   pct="$(jq -r '.context_window.used_percentage // empty' "$state" 2>/dev/null)"
-  if [ "$pct" = "20.4" ]; then
+  if [ "$pct" = "51" ]; then
     st_ok
   else
-    st_fail "carries the raw usage without rounding" "used_percentage=${pct}"
+    st_fail "carries used_percentage as it came" "used_percentage=${pct}"
   fi
   if [ "$(jq -r '.context_window.context_window_size // empty' "$state" 2>/dev/null)" = "1000000" ] &&
     [ "$(jq -r '.context_window.total_input_tokens // empty' "$state" 2>/dev/null)" = "204000" ]; then
@@ -522,35 +534,64 @@ selftest() {
     *) st_fail "shows the status bar even on a run that can't write" "$ST_OUT" ;;
   esac
 
-  # context_window is there but has no usage. A gate that only checks whether the key exists
-  # would let this through and place a record the reader can't get a value out of.
-  st_run "$(printf '{"session_id":"sess-5","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"context_window_size":1000000}}' "$proj")"
+  # context_window is there but lacks a field the reader computes from. A gate that only checks
+  # whether the key exists would let this through and place a record the reader can't get a
+  # value out of. used_percentage being present doesn't stand in for either field.
+  st_run "$(printf '{"session_id":"sess-5","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"context_window_size":1000000,"used_percentage":20}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
-    st_fail "fails on a payload with no usage" "exit=${ST_STATUS}: ${ST_OUT}"
+    st_fail "fails on a payload with no total_input_tokens" "exit=${ST_STATUS}: ${ST_OUT}"
   fi
   case "$ST_OUT" in
-    *"has no used_percentage"*) st_ok ;;
-    *) st_fail "gives a reason for the missing usage" "$ST_OUT" ;;
+    *"has no total_input_tokens"*) st_ok ;;
+    *) st_fail "gives a reason for the missing total_input_tokens" "$ST_OUT" ;;
   esac
   if [ ! -e "$tmp/usage/sess-5.json" ]; then
     st_ok
   else
-    st_fail "writes no state with no usage" "$(cat "$tmp/usage/sess-5.json" 2>/dev/null)"
+    st_fail "writes no state with no total_input_tokens" "$(cat "$tmp/usage/sess-5.json" 2>/dev/null)"
   fi
-  # Usage that is **not a number** (the string "20"). The reader folds it as a number, so
+  st_run "$(printf '{"session_id":"sess-5b","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":204000,"used_percentage":20}}' "$proj")"
+  if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-5b.json" ]; then
+    st_ok
+  else
+    st_fail "writes no state with no context_window_size" "exit=${ST_STATUS}: ${ST_OUT}"
+  fi
+  case "$ST_OUT" in
+    *"has no context_window_size"*) st_ok ;;
+    *) st_fail "gives a reason for the missing context_window_size" "$ST_OUT" ;;
+  esac
+  # used_percentage is not part of the condition: Claude Code sends it as null early in a
+  # session, and the two fields alone are what the reader needs.
+  st_run "$(printf '{"session_id":"sess-nullpct","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":0,"context_window_size":1000000,"used_percentage":null}}' "$proj")"
+  if [ "$ST_STATUS" -eq 0 ] && [ -f "$tmp/usage/sess-nullpct.json" ]; then
+    st_ok
+  else
+    st_fail "writes a record when used_percentage is null" "exit=${ST_STATUS}: ${ST_OUT}"
+  fi
+  case "$ST_OUT" in
+    *"TestModel 0%"*) st_ok ;;
+    *) st_fail "shows the figure when used_percentage is null" "$ST_OUT" ;;
+  esac
+  # The figure shown is rounded the same way the reader rounds it (20.5% shows as 21%).
+  st_run "$(printf '{"session_id":"sess-round","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":205000,"context_window_size":1000000,"used_percentage":51}}' "$proj")"
+  case "$ST_OUT" in
+    *"TestModel 21%"*) st_ok ;;
+    *) st_fail "rounds the figure shown half up" "$ST_OUT" ;;
+  esac
+  # A field that is **not a number** (the string "20"). The reader reads it as a number, so
   # letting it through would place a state whose writer is alive but whose value can't be
-  # read (the spec is a number, 0-100).
-  st_run "$(printf '{"session_id":"sess-6","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":"20"}}' "$proj")"
+  # read.
+  st_run "$(printf '{"session_id":"sess-6","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":"20","context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
-    st_fail "fails on a string usage" "exit=${ST_STATUS}: ${ST_OUT}"
+    st_fail "fails on a string total_input_tokens" "exit=${ST_STATUS}: ${ST_OUT}"
   fi
   case "$ST_OUT" in
-    *"used_percentage in the payload is not a number (type string"*) st_ok ;;
-    *) st_fail "gives a reason for usage's type" "$ST_OUT" ;;
+    *"total_input_tokens in the payload is not a number (type string"*) st_ok ;;
+    *) st_fail "gives a reason for total_input_tokens' type" "$ST_OUT" ;;
   esac
   if [ ! -e "$tmp/usage/sess-6.json" ]; then
     st_ok
@@ -567,7 +608,7 @@ selftest() {
   fi
 
   # With no session_id, the record can't be tied to a session.
-  st_run "$(printf '{"cwd":"%s","context_window":{"used_percentage":10}}' "$proj")"
+  st_run "$(printf '{"cwd":"%s","context_window":{"total_input_tokens":100000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -579,7 +620,7 @@ selftest() {
   esac
   # A session_id containing a path separator can point outside the location, so it's never
   # accepted.
-  st_run "$(printf '{"session_id":"../escape","cwd":"%s","context_window":{"used_percentage":10}}' "$proj")"
+  st_run "$(printf '{"session_id":"../escape","cwd":"%s","context_window":{"total_input_tokens":100000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -593,7 +634,7 @@ selftest() {
   # A session_id with whitespace fails at the same gate (the judgment goes through one
   # shared-library function -- accepting only the same shape as the hook's stdin, `rein
   # request`, and the watcher's R3).
-  st_run "$(printf '{"session_id":"sess a","cwd":"%s","context_window":{"used_percentage":10}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess a","cwd":"%s","context_window":{"total_input_tokens":100000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -612,7 +653,7 @@ selftest() {
   # when a value does.
   st_run "$(jq -nc --arg sid sess-lfcwd --arg cwd "$(printf '%s\nSUFFIX' "$proj")" \
     '{session_id: $sid, cwd: $cwd, model: {display_name: "TestModel"},
-      context_window: {used_percentage: 20.4}}')"
+      context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -627,7 +668,7 @@ selftest() {
   # fragment before the newline, so it doesn't land outside the location, but the record's
   # content still ends up belonging to the wrong slot).
   st_run "$(jq -nc --arg sid "$(printf 'sess-lfsid\nB')" --arg cwd "$proj" \
-    '{session_id: $sid, cwd: $cwd, context_window: {used_percentage: 20.4}}')"
+    '{session_id: $sid, cwd: $cwd, context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -644,7 +685,7 @@ selftest() {
   # same payload, so smoothing it over and writing here would place **a record nobody reads**
   # (`0.json`) -- this closes it off on the writer and reader sides at the same time.
   st_run "$(jq -nc --arg cwd "$proj" \
-    '{session_id: 0, cwd: $cwd, context_window: {used_percentage: 20.4}}')"
+    '{session_id: 0, cwd: $cwd, context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -661,7 +702,7 @@ selftest() {
   esac
   # The cwd side falls into the same slot (it's the value used to resolve the location, so
   # smoothing it over could pull in a different lineage's config).
-  st_run "$(jq -nc '{session_id: "sess-objcwd", cwd: {a: 1}, context_window: {used_percentage: 20.4}}')"
+  st_run "$(jq -nc '{session_id: "sess-objcwd", cwd: {a: 1}, context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-objcwd.json" ]; then
     st_ok
   else
@@ -672,7 +713,7 @@ selftest() {
   # both null and false). Leaving the missing-to-empty logic as `//` would turn `cwd: false`
   # into `""` (a string) that sails right through the type check -- **only this one case would
   # stay green while a hole opened up**.
-  st_run "$(jq -nc '{session_id: "sess-falsecwd", cwd: false, context_window: {used_percentage: 20.4}}')"
+  st_run "$(jq -nc '{session_id: "sess-falsecwd", cwd: false, context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-falsecwd.json" ]; then
     st_ok
   else
@@ -691,7 +732,7 @@ selftest() {
   # record still gets placed per spec.
   st_run "$(jq -nc --arg cwd "$proj" \
     '{session_id: "sess-modelnum", cwd: $cwd, model: {display_name: 0},
-      context_window: {used_percentage: 20.4}}')"
+      context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -eq 0 ] && [ -f "$tmp/usage/sess-modelnum.json" ]; then
     st_ok
   else
@@ -700,7 +741,7 @@ selftest() {
   # The same holds when `model` itself isn't an object (jq's indexing doesn't fail outright).
   st_run "$(jq -nc --arg cwd "$proj" \
     '{session_id: "sess-modelstr", cwd: $cwd, model: "Opus",
-      context_window: {used_percentage: 20.4}}')"
+      context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -eq 0 ] && [ -f "$tmp/usage/sess-modelstr.json" ]; then
     st_ok
   else
@@ -710,7 +751,7 @@ selftest() {
   # newline in any field shifts every slot after it).
   st_run "$(jq -nc --arg cwd "$proj" --arg name "$(printf 'Opus\nB')" \
     '{session_id: "sess-modellf", cwd: $cwd, model: {display_name: $name},
-      context_window: {used_percentage: 20.4}}')"
+      context_window: {total_input_tokens: 204000, context_window_size: 1000000}}')"
   if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-modellf.json" ]; then
     st_ok
   else
@@ -718,55 +759,48 @@ selftest() {
       "exit=${ST_STATUS}: ${ST_OUT} / $(cat "$tmp/usage/sess-modellf.json" 2>/dev/null)"
   fi
 
-  # Usage **outside** the spec (`docs/spec/usage-state.md` = a number, 0-100, decimals
-  # allowed). A gate that only checks type lets `NaN` and `1e400` sail through as the number
-  # type, breaking the very point of rejecting the string `"20"` at the same gate. Never places
-  # an unreadable record and claims success with exit 0.
+  # Values **outside** the spec (`docs/spec/usage-state.md` = total_input_tokens a number of 0
+  # or more, context_window_size a number above 0). A gate that only checks type lets `NaN` and
+  # `1e400` sail through as the number type, breaking the very point of rejecting the string
+  # `"20"` at the same gate. Never places an unreadable record and claims success with exit 0.
+  # Each case is `<label>|<context_window members>|<expected reason>`.
   sid=0
-  for bad_pct in NaN 1e400; do
+  while IFS='|' read -r label members reason; do
     sid=$((sid + 1))
-    st_run "$(printf '{"session_id":"sess-nf%s","cwd":"%s","context_window":{"used_percentage":%s}}' \
-      "$sid" "$proj" "$bad_pct")"
-    if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-nf${sid}.json" ]; then
+    st_run "$(printf '{"session_id":"sess-bad%s","cwd":"%s","context_window":{%s}}' \
+      "$sid" "$proj" "$members")"
+    if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-bad${sid}.json" ]; then
       st_ok
     else
-      st_fail "writes no record for a non-finite usage (${bad_pct})" \
-        "exit=${ST_STATUS}: ${ST_OUT} / $(cat "$tmp/usage/sess-nf${sid}.json" 2>/dev/null)"
+      st_fail "writes no record for ${label}" \
+        "exit=${ST_STATUS}: ${ST_OUT} / $(cat "$tmp/usage/sess-bad${sid}.json" 2>/dev/null)"
     fi
     case "$ST_OUT" in
-      *"is not a finite number"*) st_ok ;;
-      *) st_fail "gives a reason for a non-finite usage (${bad_pct})" "$ST_OUT" ;;
+      *"$reason"*) st_ok ;;
+      *) st_fail "gives a reason for ${label}" "$ST_OUT" ;;
     esac
-  done
+  done <<'CASES'
+NaN tokens|"total_input_tokens":NaN,"context_window_size":1000000|total_input_tokens in the payload is not a finite number
+1e400 tokens|"total_input_tokens":1e400,"context_window_size":1000000|total_input_tokens in the payload is not a finite number
+1e400 window size|"total_input_tokens":1,"context_window_size":1e400|context_window_size in the payload is not a finite number
+negative tokens|"total_input_tokens":-0.1,"context_window_size":1000000|total_input_tokens in the payload is below 0
+a zero window size|"total_input_tokens":1,"context_window_size":0|context_window_size in the payload is not above 0
+a negative window size|"total_input_tokens":1,"context_window_size":-1|context_window_size in the payload is not above 0
+a string window size|"total_input_tokens":1,"context_window_size":"1000000"|context_window_size in the payload is not a number (type string
+CASES
+  # The accepting side (the boundary itself): 0 tokens and the smallest positive window are
+  # inside the spec, so these are accepted and recorded. Writing the token check as "greater
+  # than 0" or the window check as "0 or more" would fail this.
   sid=0
-  for bad_pct in -0.1 100.1 99999; do
+  for good in '0|1000000' '204000|1000000' '1|0.5'; do
     sid=$((sid + 1))
-    st_run "$(printf '{"session_id":"sess-rng%s","cwd":"%s","context_window":{"used_percentage":%s}}' \
-      "$sid" "$proj" "$bad_pct")"
-    if [ "$ST_STATUS" -ne 0 ] && [ ! -e "$tmp/usage/sess-rng${sid}.json" ]; then
-      st_ok
-    else
-      st_fail "writes no record for usage outside 0-100 (${bad_pct})" \
-        "exit=${ST_STATUS}: ${ST_OUT} / $(cat "$tmp/usage/sess-rng${sid}.json" 2>/dev/null)"
-    fi
-    case "$ST_OUT" in
-      *"is outside 0-100"*) st_ok ;;
-      *) st_fail "gives a reason for out-of-range usage (${bad_pct})" "$ST_OUT" ;;
-    esac
-  done
-  # The accepting side (the boundary itself): 0 and 100 are inside the spec, so these are
-  # accepted and recorded as before. Writing the range check as "greater than 0" / "less than
-  # 100" would fail this.
-  sid=0
-  for good_pct in 0 100 20.4; do
-    sid=$((sid + 1))
-    st_run "$(printf '{"session_id":"sess-ok%s","cwd":"%s","context_window":{"used_percentage":%s}}' \
-      "$sid" "$proj" "$good_pct")"
+    st_run "$(printf '{"session_id":"sess-ok%s","cwd":"%s","context_window":{"total_input_tokens":%s,"context_window_size":%s}}' \
+      "$sid" "$proj" "${good%%|*}" "${good#*|}")"
     if [ "$ST_STATUS" -eq 0 ] &&
-      [ "$(jq -r '.context_window.used_percentage // empty' "$tmp/usage/sess-ok${sid}.json" 2>/dev/null)" = "$good_pct" ]; then
+      [ "$(jq -r '.context_window | "\(.total_input_tokens)|\(.context_window_size)"' "$tmp/usage/sess-ok${sid}.json" 2>/dev/null)" = "$good" ]; then
       st_ok
     else
-      st_fail "accepts usage inside the spec (${good_pct})" \
+      st_fail "accepts values inside the spec (${good})" \
         "exit=${ST_STATUS}: ${ST_OUT} / $(cat "$tmp/usage/sess-ok${sid}.json" 2>/dev/null)"
     fi
   done
@@ -789,7 +823,7 @@ selftest() {
   # destination too).
   printf 'usage_state_dir=%s\n' "$tmp/usage-moved" >"$proj/.rein/config"
   st_allow_project_config
-  st_run "$(printf '{"session_id":"sess-3","cwd":"%s","context_window":{"used_percentage":30}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess-3","cwd":"%s","context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$proj")"
   if [ -f "$tmp/usage-moved/sess-3.json" ]; then
     st_ok
   else
@@ -799,7 +833,7 @@ selftest() {
   # (the same fail-loud as the config layer).
   printf 'usage_state_dir=relative/path\n' >"$proj/.rein/config"
   st_allow_project_config
-  st_run "$(printf '{"session_id":"sess-4","cwd":"%s","context_window":{"used_percentage":30}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess-4","cwd":"%s","context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -815,7 +849,7 @@ selftest() {
   # the check would write into the user's own location.
   printf 'usage_state_dir=%s\n' "$tmp/usage-user" >"$tmp/user-config"
   printf 'usage_state_dir=%s\n' "$tmp/usage-unallowed" >"$proj/.rein/config"
-  st_run "$(printf '{"session_id":"sess-8","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess-8","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else
@@ -839,7 +873,7 @@ selftest() {
   # sounds off every turn to the user who already decided).
   rein_config_decision_record deny "$proj/.rein/config" ||
     st_fail "can deny the check's own fixture" "$REIN_PROJECT_ALLOW_ERROR"
-  st_run "$(printf '{"session_id":"sess-10","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess-10","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else
@@ -858,7 +892,7 @@ selftest() {
   # The counterpart to the rejecting side (allowing it makes the same content take effect
   # as-is).
   st_allow_project_config
-  st_run "$(printf '{"session_id":"sess-9","cwd":"%s","context_window":{"used_percentage":30}}' "$proj")"
+  st_run "$(printf '{"session_id":"sess-9","cwd":"%s","context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$proj")"
   if [ -f "$tmp/usage-unallowed/sess-9.json" ]; then
     st_ok
   else
@@ -879,7 +913,7 @@ selftest() {
   rein_config_allow_record "$nr_proj/.rein/config" ||
     st_fail "can allow the check's own fixture" "$REIN_PROJECT_ALLOW_ERROR"
   ST_EXTRA_ENV=("${REIN_SELFTEST_NEVER_ROOTS_ENV_NAME}=$tmp/nr-unrelated")
-  st_run "$(printf '{"session_id":"sess-nr-pass","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$nr_proj")"
+  st_run "$(printf '{"session_id":"sess-nr-pass","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$nr_proj")"
   if [ "$ST_STATUS" -eq 0 ] && [ -f "$tmp/nr-usage-pass/sess-nr-pass.json" ]; then
     st_ok
   else
@@ -891,7 +925,7 @@ selftest() {
   rein_config_allow_record "$nr_proj/.rein/config" ||
     st_fail "can allow the check's own fixture" "$REIN_PROJECT_ALLOW_ERROR"
   ST_EXTRA_ENV=("${REIN_SELFTEST_NEVER_ROOTS_ENV_NAME}=$tmp/nr-usage-hit")
-  st_run "$(printf '{"session_id":"sess-nr-hit","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$nr_proj")"
+  st_run "$(printf '{"session_id":"sess-nr-hit","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$nr_proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -935,7 +969,7 @@ selftest() {
   # value set at any layer**).
   ST_EXTRA_ENV=("HOME=$nr_home" "REIN_CONFIG_FILE=$tmp/nr-empty-user-config"
     "${REIN_SELFTEST_NEVER_ROOTS_ENV_NAME}=$nr_roots")
-  st_run "$(printf '{"session_id":"sess-nr-default","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$nr_default_proj")"
+  st_run "$(printf '{"session_id":"sess-nr-default","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$nr_default_proj")"
   if [ "$ST_STATUS" -ne 0 ]; then
     st_ok
   else
@@ -994,7 +1028,7 @@ selftest() {
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/marker-config"
     "${REIN_MANAGED_PROOF_ENV_NAME}=$mk_key"
   )
-  st_run "$(printf '{"session_id":"sess-marker-ok","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$mk_proj")"
+  st_run "$(printf '{"session_id":"sess-marker-ok","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$mk_proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else
@@ -1015,7 +1049,7 @@ selftest() {
   # settings and runs in every plain `claude` session, so this resolves through the user layer
   # exactly as before -- and says nothing, since a missing marker is not a failure.
   ST_EXTRA_ENV=()
-  st_run "$(printf '{"session_id":"sess-marker-none","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$mk_proj")"
+  st_run "$(printf '{"session_id":"sess-marker-none","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$mk_proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else
@@ -1046,7 +1080,7 @@ selftest() {
     "${REIN_MANAGED_CONFIG_ENV_NAME}=$tmp/marker-config"
     "${REIN_MANAGED_PROOF_ENV_NAME}=$mk_forged_key"
   )
-  st_run "$(printf '{"session_id":"sess-marker-bad","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"used_percentage":30}}' "$mk_proj")"
+  st_run "$(printf '{"session_id":"sess-marker-bad","cwd":"%s","model":{"display_name":"TestModel"},"context_window":{"total_input_tokens":300000,"context_window_size":1000000}}' "$mk_proj")"
   if [ "$ST_STATUS" -eq 0 ]; then
     st_ok
   else

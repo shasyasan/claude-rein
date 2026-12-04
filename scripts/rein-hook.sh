@@ -111,6 +111,7 @@ HOOK_USAGE_DIR=""
 HOOK_HANDOFF_PATH=""
 HOOK_PCT=""
 HOOK_AT=""
+HOOK_USAGE_UNREADABLE=""
 # The payload's background_tasks (the primary evidence for a child's liveness). Kept as two
 # separate values: whether the key is present, and how many entries are running. "Key absent"
 # (the evidence itself is gone) and "0 entries" (no children) are different states -- treating
@@ -468,37 +469,70 @@ hook_is_subagent() {
 # double that fixed cost. Extraction is written to match only a narrow shape, and falls back to
 # jq for an authoritative read the moment anything is even slightly off (a key appearing twice,
 # a non-numeric value).
+#
+# **The figure compared against the thresholds is total_input_tokens as a rounded percentage of
+# context_window_size, never the record's used_percentage.** From Claude Code 2.1.336 on,
+# used_percentage is measured against the auto-compact window (400K on `auto`) rather than the
+# model's window, so its meaning moves with a setting outside rein; the thresholds are set
+# against the model's window, and comparing them to used_percentage would hand a session on
+# `auto` over at 160K tokens instead of 400K. The formula is the one the status line docs give for
+# measuring against the model's full window, and it equals used_percentage before 2.1.336.
 # Returns 0 = read successfully (HOOK_PCT, HOOK_AT) / 1 = state missing or value unreadable
+# (HOOK_USAGE_UNREADABLE then names the fields that could not be read)
 hook_read_usage() {
-  local content=""
+  local content="" tokens size read_back
   HOOK_PCT=""
   HOOK_AT=""
+  HOOK_USAGE_UNREADABLE="context_window.total_input_tokens and context_window.context_window_size"
   [ -f "$HOOK_STATE_FILE" ] || return 1
   IFS= read -r -d '' content <"$HOOK_STATE_FILE" 2>/dev/null || :
   [ -n "$content" ] || return 1
   hook_scan_json_string "$content" 'at'
   HOOK_AT="$HOOK_SCANNED"
-  hook_scan_json_number "$content" 'used_percentage'
-  HOOK_PCT="$HOOK_SCANNED"
-  if [ -z "$HOOK_PCT" ]; then
-    # Only spawn jq when the shape is off (repeated key, non-numeric value, multiple lines).
-    HOOK_PCT="$(jq -r '.context_window.used_percentage // empty | floor' "$HOOK_STATE_FILE" 2>/dev/null)"
-    case "$HOOK_PCT" in
-      '' | *[!0-9]*)
-        HOOK_PCT=""
-        return 1
-        ;;
-    esac
+  hook_scan_json_number "$content" 'total_input_tokens'
+  tokens="$HOOK_SCANNED"
+  hook_scan_json_number "$content" 'context_window_size'
+  size="$HOOK_SCANNED"
+  # Past 15 digits `tokens * 200` can overflow bash's 64-bit arithmetic, so such a value is left
+  # to jq's authoritative read like any other off shape.
+  if [ -n "$tokens" ] && [ -n "$size" ] && [ "${#tokens}" -le 15 ] && [ "${#size}" -le 15 ] &&
+    [ "$size" -gt 0 ]; then
+    HOOK_PCT="$(((tokens * 200 + size) / (size * 2)))"
+    HOOK_USAGE_UNREADABLE=""
+    return 0
   fi
+  # Only spawn jq when the shape is off (repeated key, a missing or non-integer value, multiple
+  # lines). The same read names which of the two fields is unreadable, for the warning. The
+  # condition and the figure are REIN_USAGE_JQ_DEFS (lib/rein-common.sh), the definition the
+  # writer and doctor go through, which the bash fast path above has to keep matching.
+  read_back="$(jq -r "$REIN_USAGE_JQ_DEFS"'
+    (try .context_window catch null) as $cw
+    | [ ("total_input_tokens", "context_window_size") as $k
+        | select(($cw | rein_usage_field_reject($k)) != "")
+        | "context_window." + $k ]
+    | if length == 0
+        then ($cw | rein_usage_figure | tostring)
+        else "!" + join(" and ") end' "$HOOK_STATE_FILE" 2>/dev/null)"
+  case "$read_back" in
+    *$'\n'* | '') return 1 ;;
+    '!'*)
+      HOOK_USAGE_UNREADABLE="${read_back#!}"
+      return 1
+      ;;
+    *[!0-9]*) return 1 ;;
+  esac
+  HOOK_PCT="$read_back"
+  HOOK_USAGE_UNREADABLE=""
   return 0
 }
 
 # Where an extraction result lands (received without spawning a `$( )` subshell).
 HOOK_SCANNED=""
 
-# Extract `"<key>":<number>` from single-line JSON (rounded to an integer). If the key appears
-# more than once, there's no way to know which value is right, so it's left empty (the caller
-# falls back to jq). Some writers put a space after the `:` and some don't (same JSON meaning
+# Extract `"<key>":<integer>` from single-line JSON (a decimal or exponent is left empty, so the
+# caller's jq rounds it the same way as every other value). If the key appears more than once,
+# there's no way to know which value is right, so it's left empty (the caller falls back to
+# jq). Some writers put a space after the `:` and some don't (same JSON meaning
 # either way -- putting only one shape on the fast path would make the fixed cost spike just by
 # switching writers).
 hook_scan_json_number() {
@@ -515,9 +549,9 @@ hook_scan_json_number() {
   esac
   # **Require a terminator (`,` or `}`) after the value.** The writer is outside rein, and a
   # non-atomic write (truncate with `>`, then append) is possible -- reading a half-written
-  # `..."used_percentage":4` without checking for a terminator would take "everything that's
-  # left" as the value, turning 41% into 4% (that Stop call would then judge it below threshold
-  # and never push a handover). Unterminated input is never settled on the fast path; it falls
+  # `..."total_input_tokens":4` without checking for a terminator would take "everything that's
+  # left" as the value, turning 410K tokens into 4 (that Stop call would then judge it below
+  # threshold and never push a handover). Unterminated input is never settled on the fast path; it falls
   # back to the caller's jq (the same treatment given to any malformed shape needing an
   # authoritative re-read).
   case "$rest" in
@@ -527,7 +561,6 @@ hook_scan_json_number() {
   value="${rest%%,*}"
   value="${value%%\}*}"
   value="${value// /}"
-  value="${value%%.*}"
   case "$value" in
     '' | *[!0-9]*) return 0 ;;
   esac
@@ -795,8 +828,8 @@ hook_emit_missing() {
 
 hook_emit_invalid() {
   local text
-  printf -v text '[rein] Cannot read used_percentage from the state file (%s), so no threshold check can run. Check the contents of that file -- one JSON line whose context_window.used_percentage is a number from 0 to 100 -- and what the command in the statusLine entry of the Claude Code settings (statusLine.command) writes there, and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
-    "$2" "$3"
+  printf -v text '[rein] Cannot read %s from the state file (%s), so no threshold check can run. Check the contents of that file -- one JSON line whose context_window.total_input_tokens is a number of 0 or more and whose context_window.context_window_size is a number above 0 -- and what the command in the statusLine entry of the Claude Code settings (statusLine.command) writes there, and fix what is broken. If you cannot fix it, tell the user what you checked and what is wrong. [rein:%s]' \
+    "$HOOK_USAGE_UNREADABLE" "$2" "$3"
   jq -nc --arg event "$1" --arg context "$text" \
     '{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}}'
 }
@@ -2679,7 +2712,7 @@ EOF
   # The managed marker env: resolving the lineage.
   # (a) Below threshold, silence. No location is created either (never leave state behind for a
   # project that isn't using rein).
-  rein_st_write_usage "$usage" sess-a 5
+  rein_st_write_usage "$usage" sess-a 50000
   payload="$(rein_st_hook_payload sess-a "$proj" "$transcripts/sess-a.jsonl")"
   st_hook post-tool-batch "$payload"
   st_expect_silent "stays silent below threshold"
@@ -2868,7 +2901,7 @@ EOF
   # (moving the working tree via EnterWorktree leaves recall and records on the original
   # lineage).
   mkdir -p "$tmp/worktree"
-  rein_st_write_usage "$usage" sess-a 12
+  rein_st_write_usage "$usage" sess-a 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-a "$tmp/worktree" "$transcripts/sess-a.jsonl")"
   st_expect_contains "judges by the lineage's config even when cwd has moved" "10%"
   st_expect_true "places the marker at the original lineage" test -f "$hook_state/sess-a.notice"
@@ -3086,7 +3119,7 @@ EOF
   rein_ensure_runtime_token "$neighbour_runtime" ||
     st_fail "the neighbour lineage fixture can hold a marker key file" "$REIN_RUNTIME_ERROR"
   neighbour_key="$REIN_MARKER_KEY_FILE"
-  rein_st_write_usage "$usage" sess-forged-token 12
+  rein_st_write_usage "$usage" sess-forged-token 120000
   for forged in absent empty relative unresolvable elsewhere neighbour guessed token-file name-file \
     symlink wrong-content; do
     forged_proof=""
@@ -3210,7 +3243,7 @@ EOF
   # matching owner file still acts exactly as before -- so the rule above cannot have collapsed
   # into "always reject." The only difference between the two runs is whether the runtime
   # directory the marker names has been claimed.
-  rein_st_write_usage "$usage" sess-owner-present 12
+  rein_st_write_usage "$usage" sess-owner-present 120000
   ST_ENV=("${ST_ENV_MANAGED[@]}")
   st_hook post-tool-batch "$(rein_st_hook_payload sess-owner-present "$proj" "$transcripts/sess-a.jsonl")"
   st_expect_contains "a marker whose runtime directory is claimed still fires" "10%"
@@ -3242,7 +3275,7 @@ EOF
   rein_ensure_runtime_token "$in_tree_runtime" ||
     st_fail "the in-tree runtime fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
   in_tree_key="$REIN_MARKER_KEY_FILE"
-  rein_st_write_usage "$usage" sess-in-tree 12
+  rein_st_write_usage "$usage" sess-in-tree 120000
   ST_ENV=("${ST_ENV_BASE[@]}"
     "REIN_USAGE_STATE_DIR=$usage"
     "${REIN_MANAGED_ENV_NAME}=1"
@@ -3281,7 +3314,7 @@ EOF
   local evade evade_cwd in_tree_link
   in_tree_link="self"
   ln -s . "$in_tree_proj/$in_tree_link"
-  rein_st_write_usage "$usage" sess-in-tree 12
+  rein_st_write_usage "$usage" sess-in-tree 120000
   for evade in trailing-slash dot-segment symlink; do
     case "$evade" in
       trailing-slash) evade_cwd="$in_tree_proj/" ;;
@@ -3344,7 +3377,7 @@ EOF
   # config, runtime directory), and the usage record is past the threshold -- the exact call
   # that fires when the marker is present. The single window still gets nothing.
   ST_ENV=("${ST_ENV_BASE[@]}" "XDG_STATE_HOME=$tmp/state")
-  rein_st_write_usage "$usage" sess-unmanaged 12
+  rein_st_write_usage "$usage" sess-unmanaged 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-unmanaged "$proj" "$transcripts/sess-unmanaged.jsonl")"
   st_expect_silent "a set-up lineage still gets nothing without the marker"
   st_expect_true "places no marker for a session without the managed marker" \
@@ -3377,7 +3410,7 @@ EOF
   rm -f "$hook_state"/sess-*
 
   # PostToolBatch: the advisory.
-  rein_st_write_usage "$usage" sess-a 12
+  rein_st_write_usage "$usage" sess-a 120000
   payload="$(rein_st_hook_payload sess-a "$proj" "$transcripts/sess-a.jsonl")"
   st_hook post-tool-batch "$payload"
   if st_expect_status "fires at the advisory threshold" 0; then
@@ -3439,7 +3472,7 @@ EOF
   # atomically). A sequential check can't tell this apart from "delete, then place" -- so this
   # actually launches them concurrently to measure it.
   rm -f "$hook_state"/sess-race.*
-  rein_st_write_usage "$usage" sess-race 12
+  rein_st_write_usage "$usage" sess-race 120000
   local race_out race_hits i
   race_out="$tmp/race"
   mkdir -p "$race_out"
@@ -3468,7 +3501,7 @@ EOF
   # sometimes, timing-dependent -- so this creates the "a claim marker exists" state directly to
   # measure it **deterministically**).
   rm -f "$hook_state"/sess-claim.*
-  rein_st_write_usage "$usage" sess-claim 12
+  rein_st_write_usage "$usage" sess-claim 120000
   mkdir -p "$hook_state/sess-claim.notice.claim"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-claim "$proj" "$transcripts/sess-claim.jsonl")"
   st_expect_silent "stays silent while another run's claim is active"
@@ -3483,7 +3516,7 @@ EOF
   # The handover trigger point. The advisory wording is never emitted (a weak advisory never
   # undoes a strong trigger).
   rm -f "$hook_state"/sess-a.*
-  rein_st_write_usage "$usage" sess-a 25
+  rein_st_write_usage "$usage" sess-a 250000
   st_hook post-tool-batch "$payload"
   if st_expect_status "fires at the handover trigger point" 0; then
     st_expect_contains "fills in the trigger point's value" "20%"
@@ -3513,7 +3546,7 @@ EOF
   # cooldown, only "ask the user to start the watcher."
   local payload_wm
   rm -f "$hook_state"/sess-wm.*
-  rein_st_write_usage "$usage" sess-wm 25
+  rein_st_write_usage "$usage" sess-wm 250000
   rein_st_write_marker "$marker" "sess-wm" "$(rein_iso_now)" "$tmp/handoff.md" "$proj"
   payload_wm="$(rein_st_hook_payload sess-wm "$proj" "$transcripts/sess-wm.jsonl")"
   st_hook post-tool-batch "$payload_wm"
@@ -3532,7 +3565,7 @@ EOF
   # thresholds**, which is where that advisory fires -- so this can't pass on silence, only on
   # the right message replacing the wrong one.
   rm -f "$hook_state"/sess-wm.*
-  rein_st_write_usage "$usage" sess-wm 12
+  rein_st_write_usage "$usage" sess-wm 120000
   st_hook post-tool-batch "$payload_wm"
   if st_expect_status "reports a missing watcher below the trigger point too" 0; then
     st_expect_contains "the below-threshold report carries the operation to start the watcher" \
@@ -3548,7 +3581,7 @@ EOF
     test ! -e "$hook_state/sess-wm.notice"
   # Usage goes back to the at-threshold fixture, and the watcher-missing cooldown is left
   # **consumed** -- that is exactly the state the cost checks below measure from.
-  rein_st_write_usage "$usage" sess-wm 25
+  rein_st_write_usage "$usage" sess-wm 250000
 
   # The advisory channel **checks identity (`ps`) before the cooldown, even during the
   # cooldown**. It emits something different depending on whether the watcher is around (if it
@@ -3639,9 +3672,10 @@ EOF
   rein_st_write_usage "$usage" sess-bad '"NaN"'
   st_hook post-tool-batch "$(rein_st_hook_payload sess-bad "$proj" "$transcripts/sess-bad.jsonl")"
   if st_expect_status "does not fail even on a corrupt value" 0; then
-    st_expect_contains "reports the corrupt value" "used_percentage"
+    st_expect_contains "names only the field that cannot be read" \
+      "Cannot read context_window.total_input_tokens from the state file"
     st_expect_contains "the corrupt-value warning says to check the file's shape" \
-      "Check the contents of that file -- one JSON line whose context_window.used_percentage is a number from 0 to 100"
+      "Check the contents of that file -- one JSON line whose context_window.total_input_tokens is a number of 0 or more and whose context_window.context_window_size is a number above 0"
     st_expect_contains "the corrupt-value warning says to check what the statusLine command writes" \
       "what the command in the statusLine entry of the Claude Code settings (statusLine.command) writes there"
     st_expect_contains "the corrupt-value warning says to tell the user what can't be fixed" \
@@ -3655,20 +3689,100 @@ EOF
   # 25% into 2% -- reading it as below threshold and never pushing a handover. Unterminated input
   # is never settled on the fast path; it falls back to jq for an authoritative re-read (which
   # also can't read it here, so this reports the "value unreadable" -- i.e. corrupt -- case).
-  printf '{"at":"%s","session_id":"sess-torn","context_window":{"used_percentage":2' \
+  printf '{"at":"%s","session_id":"sess-torn","context_window":{"context_window_size":1000000,"total_input_tokens":2' \
     "$(rein_iso_now)" >"$usage/sess-torn.json"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-torn "$proj" "$transcripts/sess-torn.jsonl")"
   if st_expect_status "does not fail even on a half-written state file" 0; then
-    st_expect_contains "never uses the half-written value as the threshold" "used_percentage"
+    st_expect_contains "never uses the half-written value as the threshold" \
+      "Cannot read context_window.total_input_tokens and context_window.context_window_size from the state file"
   fi
   rm -f "$hook_state"/sess-torn.*
   # The counterpart on the "let it through" side: once terminated with `}` (even with no
   # trailing comma), the fast path reads it.
-  printf '{"at":"%s","session_id":"sess-tail","context_window":{"used_percentage":25}}\n' \
+  printf '{"at":"%s","session_id":"sess-tail","context_window":{"context_window_size":1000000,"total_input_tokens":250000}}\n' \
     "$(rein_iso_now)" >"$usage/sess-tail.json"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-tail "$proj" "$transcripts/sess-tail.jsonl")"
   st_expect_contains "reads the value once terminated" "currently 25%"
   rm -f "$hook_state"/sess-tail.*
+
+  # The figure compared against the thresholds is total_input_tokens as a rounded percentage of
+  # context_window_size, never used_percentage: from Claude Code 2.1.336 on, used_percentage is
+  # measured against the auto-compact window, so on `auto` (400K) it reads 2.5 times the tokens'
+  # share of the model's window. Each side is measured with the other side pointing the opposite
+  # way, so a hook reading the wrong field fails one of the two.
+  rein_st_write_usage "$usage" sess-pct-only 50000 "" 1000000 75
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-pct-only "$proj" "$transcripts/sess-pct-only.jsonl")"
+  st_expect_silent "never rings on used_percentage alone past both thresholds"
+  rein_st_write_usage "$usage" sess-tokens-only 120000 "" 1000000 3
+  log_before="$(st_log_lines "$fire_log")"
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-tokens-only "$proj" "$transcripts/sess-tokens-only.jsonl")"
+  st_expect_contains "rings on the tokens' share of the window alone, and shows that figure" "(currently 12%)"
+  st_expect_true "the fire log's reason carries the same figure" \
+    test "$(tail -n 1 "$fire_log" | jq -r '.reason')" = "notice:12"
+  st_expect_true "leaves exactly one firing in the fire log" \
+    test "$(st_log_lines "$fire_log")" -eq "$((log_before + 1))"
+  # The window size comes from the record: the same 120K tokens on a 200K model window is 60%,
+  # past the handover trigger point.
+  rein_st_write_usage "$usage" sess-small-window 120000 "" 200000 60
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-small-window "$proj" "$transcripts/sess-small-window.jsonl")"
+  st_expect_contains "divides by the record's own window size" "(currently 60%)"
+  # Rounded, not floored (used_percentage before 2.1.336 was rounded, so the same token count
+  # rings at the same place it did then): 9.5% rings the 10% advisory and 9.4999% does not. The
+  # decimal literal takes the jq fallback, which has to round the same way.
+  rein_st_write_usage "$usage" sess-round-up 95000
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-round-up "$proj" "$transcripts/sess-round-up.jsonl")"
+  st_expect_contains "rounds half up on the fast path" "(currently 10%)"
+  rein_st_write_usage "$usage" sess-round-down 94999
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-round-down "$proj" "$transcripts/sess-round-down.jsonl")"
+  st_expect_silent "rounds down below the half"
+  rein_st_write_usage "$usage" sess-round-jq 95000.0
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-round-jq "$proj" "$transcripts/sess-round-jq.jsonl")"
+  st_expect_contains "rounds half up on the jq fallback too" "(currently 10%)"
+  # The unreadable-record warning names the field that cannot be read, one at a time.
+  printf '{"at":"%s","session_id":"sess-no-tokens","context_window":{"context_window_size":1000000,"used_percentage":40}}\n' \
+    "$(rein_iso_now)" >"$usage/sess-no-tokens.json"
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-no-tokens "$proj" "$transcripts/sess-no-tokens.jsonl")"
+  st_expect_contains "names a missing total_input_tokens" \
+    "Cannot read context_window.total_input_tokens from the state file"
+  rein_st_write_usage "$usage" sess-zero-window 120000 "" 0 40
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-zero-window "$proj" "$transcripts/sess-zero-window.jsonl")"
+  st_expect_contains "names a zero context_window_size" \
+    "Cannot read context_window.context_window_size from the state file"
+  rein_st_write_usage "$usage" sess-neg-tokens -1
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-neg-tokens "$proj" "$transcripts/sess-neg-tokens.jsonl")"
+  st_expect_contains "names a negative total_input_tokens" \
+    "Cannot read context_window.total_input_tokens from the state file"
+
+  # The default thresholds (30 / 40) on the records each window setting writes. The project
+  # config is placed again without the two threshold keys, so the defaults are what is measured.
+  printf 'notice_cooldown_sec=120\nusage_stale_sec=180\nusage_state_dir=%s\n' "$usage" >"$records/config"
+  st_allow_records_config
+  # A 1M auto-compact window: the advisory at 300K tokens, the handover trigger at 400K, the
+  # same token counts as before 2.1.336.
+  rein_st_write_usage "$usage" sess-1m 290000 "" 1000000 29
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-1m "$proj" "$transcripts/sess-1m.jsonl")"
+  st_expect_silent "a 1M window stays silent at 290K tokens on the default thresholds"
+  rein_st_write_usage "$usage" sess-1m 300000 "" 1000000 30
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-1m "$proj" "$transcripts/sess-1m.jsonl")"
+  st_expect_contains "a 1M window gets the advisory at 300K tokens" "Context usage has passed 30% (currently 30%)"
+  st_expect_true "the 300K advisory's fire log reason" \
+    test "$(tail -n 1 "$fire_log" | jq -r '.reason')" = "notice:30"
+  rein_st_write_usage "$usage" sess-1m 400000 "" 1000000 40
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-1m "$proj" "$transcripts/sess-1m.jsonl")"
+  st_expect_contains "a 1M window gets the handover trigger at 400K tokens" "Context usage has reached 40% (currently 40%)"
+  st_expect_true "the 400K handover trigger's fire log reason" \
+    test "$(tail -n 1 "$fire_log" | jq -r '.reason')" = "handover:40"
+  # The `auto` window (400K) as 2.1.336 writes it: used_percentage at the thresholds while the
+  # tokens are at 120K and 160K. Neither rings.
+  rein_st_write_usage "$usage" sess-auto 120000 "" 1000000 30
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-auto "$proj" "$transcripts/sess-auto.jsonl")"
+  st_expect_silent "an auto window never gets the advisory at 120K tokens"
+  rein_st_write_usage "$usage" sess-auto 160000 "" 1000000 40
+  st_hook post-tool-batch "$(rein_st_hook_payload sess-auto "$proj" "$transcripts/sess-auto.jsonl")"
+  st_expect_silent "an auto window never gets the handover trigger at 160K tokens"
+  printf 'threshold_notice=10\nthreshold_handover=20\nnotice_cooldown_sec=120\nusage_stale_sec=180\nusage_state_dir=%s\n' \
+    "$usage" >"$records/config"
+  st_allow_records_config
 
   # A location whose path contains a JSON metacharacter (`"`). `usage_state_dir` is a literal
   # value from the config layer, and it's legal in a macOS filename. Embedding the injection's
@@ -3683,8 +3797,8 @@ EOF
   ST_ENV=("${ST_ENV_MANAGED[@]}" "REIN_USAGE_STATE_DIR=$quoted_usage")
   st_hook post-tool-batch "$(rein_st_hook_payload sess-quoted "$proj" "$transcripts/sess-quoted.jsonl")"
   st_expect_json "the injection stays valid JSON even for a location with a JSON metacharacter in its path" \
-    '.hookSpecificOutput.additionalContext | contains("used_percentage") and contains("sess-quoted.json")'
-  rein_st_write_usage "$quoted_usage" sess-quoted2 12 \
+    '.hookSpecificOutput.additionalContext | contains("total_input_tokens") and contains("sess-quoted.json")'
+  rein_st_write_usage "$quoted_usage" sess-quoted2 120000 \
     "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-quoted2 "$proj" "$transcripts/sess-quoted2.jsonl")"
   st_expect_json "the freshness warning is also valid JSON for the same location" \
@@ -3696,7 +3810,7 @@ EOF
 
   # Freshness is judged from the writer's own `at` timestamp (never spawns `stat`). This checks
   # both sides of the threshold.
-  rein_st_write_usage "$usage" sess-stale 12 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
+  rein_st_write_usage "$usage" sess-stale 120000 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-stale "$proj" "$transcripts/sess-stale.jsonl")"
   if st_expect_status "emits the freshness warning" 0; then
     # The minute count comes from the freshness key (usage_stale_sec=180). If it were reusing
@@ -3716,29 +3830,29 @@ EOF
   st_expect_contains "falls through to the normal threshold check after the freshness warning" "10%"
   # Staleness **between** the cooldown (120 seconds) and freshness (180 seconds) -- tells apart
   # which key is actually being checked.
-  rein_st_write_usage "$usage" sess-midage 12 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 150))" +%Y-%m-%dT%H:%M:%SZ)"
+  rein_st_write_usage "$usage" sess-midage 120000 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 150))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-midage "$proj" "$transcripts/sess-midage.jsonl")"
   st_expect_contains "falls through to the normal threshold check within the freshness window" "10%"
   st_expect_not_contains "emits no warning within the freshness window" "has not been updated in over"
   st_expect_not_contains "gives no statusLine repair instruction within the freshness window" \
     "Check the statusLine entry"
-  # A writer that puts a space after `: ` is read from the same evidence (`at`, `used_percentage`)
+  # A writer that puts a space after `: ` is read from the same evidence (`at`, the token counts)
   # just the same. This combines an old `at` with a new mtime, so this check fails if `at` isn't
   # actually being read.
-  rein_st_write_usage_spaced "$usage" sess-spaced 12 \
+  rein_st_write_usage_spaced "$usage" sess-spaced 120000 \
     "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-spaced "$proj" "$transcripts/sess-spaced.jsonl")"
   st_expect_contains "reads freshness from at even for a spaced writer" "over 3 minutes"
-  rein_st_write_usage_spaced "$usage" sess-spaced2 12
+  rein_st_write_usage_spaced "$usage" sess-spaced2 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-spaced2 "$proj" "$transcripts/sess-spaced2.jsonl")"
   st_expect_contains "reads the usage percentage even for a spaced writer" "10%"
 
   # A writer that stamps no timestamp falls back to mtime (both sides: new and old).
-  rein_st_write_usage_without_at "$usage" sess-noat 12
+  rein_st_write_usage_without_at "$usage" sess-noat 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-noat "$proj" "$transcripts/sess-noat.jsonl")"
   st_expect_contains "the threshold check still runs with no at" "10%"
   st_expect_not_contains "never rings freshness with a fresh mtime" "has not been updated in over"
-  rein_st_write_usage_without_at "$usage" sess-noat-old 12
+  rein_st_write_usage_without_at "$usage" sess-noat-old 120000
   touch -t 202001010000 "$usage/sess-noat-old.json"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-noat-old "$proj" "$transcripts/sess-noat-old.jsonl")"
   st_expect_contains "falls back to mtime for freshness with no at" "over 3 minutes"
@@ -3747,7 +3861,7 @@ EOF
   # only `agent_type` present is the **primary session** launched with `claude --agent <name>`
   # (observed) -- staying silent there would drop the whole primary session out of
   # monitoring, so this does not stay silent.
-  rein_st_write_usage "$usage" sess-sub 12
+  rein_st_write_usage "$usage" sess-sub 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-sub "$proj" "$transcripts/sess-sub.jsonl" '{"agent_id":"a-1","agent_type":"Explore"}')"
   st_expect_silent "stays silent in a subagent context (agent_id)"
   st_expect_true "creates no marker in a subagent context either" test ! -e "$hook_state/sess-sub.notice"
@@ -3756,7 +3870,7 @@ EOF
 
   # Delivery confirmation: silently clears the pending record once the verification token appears in
   # the transcript.
-  rein_st_write_usage "$usage" sess-ok 12
+  rein_st_write_usage "$usage" sess-ok 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-ok "$proj" "$transcripts/sess-ok.jsonl")"
   nonce="$(st_nonce_of "$ST_OUT")"
   rein_st_write_transcript_nonce "$transcripts/sess-ok.jsonl" "$nonce"
@@ -3765,7 +3879,7 @@ EOF
   st_expect_silent "silently clears the pending record once delivered"
   st_expect_true "clears the pending record once judged" test ! -f "$hook_state/sess-ok.pending-verify"
   # Reports it when not delivered (a mechanical check for "fired, but never reached anyone").
-  rein_st_write_usage "$usage" sess-lost 12
+  rein_st_write_usage "$usage" sess-lost 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-lost "$proj" "$transcripts/sess-lost.jsonl")"
   rein_st_write_transcript_nonce "$transcripts/sess-lost.jsonl" "rein-other"
   printf '%s\n%s\n%s\n' "rein-lost" "$transcripts/sess-lost.jsonl" "1" >"$hook_state/sess-lost.pending-verify"
@@ -3782,7 +3896,7 @@ EOF
   st_expect_not_contains "the non-delivery report is no longer a bare report" "Please check the cause."
   # The transcript path comes from the payload and can carry a JSON metacharacter; the report
   # has to stay valid JSON and carry the path intact.
-  rein_st_write_usage "$usage" sess-lostq 12
+  rein_st_write_usage "$usage" sess-lostq 120000
   printf '%s\n%s\n%s\n' "rein-lostq" "$transcripts/lost\"q.jsonl" "1" >"$hook_state/sess-lostq.pending-verify"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-lostq "$proj" "$transcripts/sess-lostq.jsonl")"
   st_expect_json "the non-delivery report stays valid JSON for a transcript path with a JSON metacharacter" \
@@ -3790,7 +3904,7 @@ EOF
   rm -f "$hook_state"/sess-lostq.*
   # Never checks within the grace period (never says "not delivered" before it's even had a
   # chance to be written to the transcript).
-  rein_st_write_usage "$usage" sess-young 5
+  rein_st_write_usage "$usage" sess-young 50000
   printf '%s\n%s\n%s\n' "rein-young" "$transcripts/none.jsonl" "$(($(rein_now_epoch) + 600))" \
     >"$hook_state/sess-young.pending-verify"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-young "$proj" "$transcripts/sess-young.jsonl")"
@@ -3818,7 +3932,7 @@ EOF
   # (indistinguishable, byte for byte, from a real subagent's silence -- output alone can't tell
   # them apart). Rejection is decided **ahead of any user-derived data**, so the check itself
   # never shifts even when the values do.
-  rein_st_write_usage "$usage" sess-lf 12
+  rein_st_write_usage "$usage" sess-lf 120000
   st_hook post-tool-batch \
     "$(rein_st_hook_payload "$(printf 'sess-lf\nINJECTED')" "$proj" "$transcripts/sess-lf.jsonl")"
   if st_expect_status "rejects a session_id containing a newline" 1; then
@@ -3828,7 +3942,7 @@ EOF
   # The counterpart (measuring both sides): a real subagent (agent_id given explicitly) still
   # stays silent as before -- confirming the newline rejection never gets tangled up with
   # subagent silence.
-  rein_st_write_usage "$usage" sess-lf-ctl 12
+  rein_st_write_usage "$usage" sess-lf-ctl 120000
   st_hook post-tool-batch \
     "$(rein_st_hook_payload sess-lf-ctl "$proj" "$transcripts/sess-lf-ctl.jsonl" '{"agent_id":"a-lf"}')"
   st_expect_silent "a real subagent still stays silent as before"
@@ -3840,7 +3954,7 @@ EOF
   # value that fits on one line (`agent_id: 0`) become the non-empty string `"0"` without
   # shifting any line, so **the hook goes silent and exits 0 on every event**. Both are closed
   # by this one type check at the entry point.
-  rein_st_write_usage "$usage" sess-obj 12
+  rein_st_write_usage "$usage" sess-obj 120000
   st_hook post-tool-batch "$(jq -nc --arg sid sess-obj --arg t "$transcripts/sess-obj.jsonl" \
     '{session_id: $sid, cwd: {a: 1}, transcript_path: $t}')"
   if st_expect_status "rejects a non-string cwd" 1; then
@@ -3849,7 +3963,7 @@ EOF
   # The silent side (agent_id). **A no-op pass and this output are indistinguishable, byte for
   # byte**, so this checks not just the exit code but that a reason actually appears on stderr
   # (the inverse of `st_expect_silent`).
-  rein_st_write_usage "$usage" sess-num 12
+  rein_st_write_usage "$usage" sess-num 120000
   st_hook post-tool-batch "$(jq -nc --arg sid sess-num --arg t "$transcripts/sess-num.jsonl" \
     --arg cwd "$proj" '{session_id: $sid, cwd: $cwd, agent_id: 0, transcript_path: $t}')"
   if st_expect_status "rejects a non-string agent_id (never ends silently)" 1; then
@@ -3859,7 +3973,7 @@ EOF
   # let `//` return its right-hand side for both null and false, turning `cwd: false` into the
   # string `""`, sailing past the type check, and **silently collapsing an explicit value into
   # the same meaning as "the key is missing"** (cwd is used to resolve the location and config).
-  rein_st_write_usage "$usage" sess-false 12
+  rein_st_write_usage "$usage" sess-false 120000
   st_hook post-tool-batch "$(jq -nc --arg sid sess-false --arg t "$transcripts/sess-false.jsonl" \
     '{session_id: $sid, cwd: false, transcript_path: $t}')"
   if st_expect_status "rejects a false cwd" 1; then
@@ -3918,7 +4032,7 @@ EOF
   # valid epoch would still be sitting there (that failure to reach it does happen -- hook_die
   # never updates last-seen). Clearing the field first and checking with `-ge` fails on an empty
   # string, `0`, or a carried-over value alike.
-  rein_st_write_usage "$usage" sess-str 12
+  rein_st_write_usage "$usage" sess-str 120000
   hook_now_before="$(rein_now_epoch)"
   : >"$health/last-seen.PostToolBatch"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-str "$proj" "$transcripts/sess-str.jsonl")"
@@ -3926,7 +4040,7 @@ EOF
     test "$(cat "$health/last-seen.PostToolBatch" 2>/dev/null)" -ge "$hook_now_before"
 
   # Stop.
-  rein_st_write_usage "$usage" sess-stop 25
+  rein_st_write_usage "$usage" sess-stop 250000
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   st_expect_silent "never blocks the stop with no pointer"
   rein_st_write_pointer "$pointer" "sess-other" "other" "$proj" 1
@@ -3934,18 +4048,21 @@ EOF
   st_expect_silent "never blocks the stop when the pointer names a different session"
   rein_st_write_pointer "$pointer" "sess-stop" "current" "$proj" 1
 
-  rein_st_write_usage "$usage" sess-stop 15
+  rein_st_write_usage "$usage" sess-stop 150000
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   st_expect_silent "never blocks the stop below the trigger point"
-  rein_st_write_usage "$usage" sess-stop 25 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
+  rein_st_write_usage "$usage" sess-stop 150000 "" 1000000 75
+  st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl" '{"background_tasks":[]}')"
+  st_expect_silent "never blocks the stop on used_percentage alone past the trigger point"
+  rein_st_write_usage "$usage" sess-stop 250000 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   st_expect_silent "never blocks the stop when usage is stale"
   st_expect_true "a turn deferred by staleness never consumes the latch" test ! -e "$hook_state/stop-latch.g1"
-  rein_st_write_usage "$usage" sess-stop 25 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 150))" +%Y-%m-%dT%H:%M:%SZ)"
+  rein_st_write_usage "$usage" sess-stop 250000 "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 150))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl" '{"background_tasks":[]}')"
   st_expect_json "blocks the stop within the freshness window" '.decision == "block"'
   rm -f "$hook_state/stop-latch.g1"
-  rein_st_write_usage "$usage" sess-stop 25
+  rein_st_write_usage "$usage" sess-stop 250000
 
   # Never pushes while children are running (replacing the parent takes the children down with
   # it). The primary evidence is the payload's background_tasks (while running, its entry's
@@ -4338,7 +4455,7 @@ DATESHIM
   # period, the suppression window after a watcher-missing notice). This confirms only that the
   # marker still gets placed, with each gate raised one at a time.
   rm -f "$handover_ready" "$wait_latch"
-  rein_st_write_usage "$usage" sess-stop 5
+  rein_st_write_usage "$usage" sess-stop 50000
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   # Each of the gates below carries the notice with it, so each one is measured for the line as
   # well as for the marker -- a gate that silently swallowed the notice while still placing the
@@ -4351,7 +4468,7 @@ DATESHIM
   fi
   st_expect_true "still places the marker below the trigger point" test -f "$handover_ready"
   rm -f "$handover_ready" "$wait_latch"
-  rein_st_write_usage "$usage" sess-stop 25 \
+  rein_st_write_usage "$usage" sess-stop 250000 \
     "$(TZ=UTC date -u -r "$(($(rein_now_epoch) - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   st_expect_json "still announces the wait even with stale usage" \
@@ -4362,7 +4479,7 @@ DATESHIM
   st_expect_json "still announces the wait even with no usage record" \
     '.decision == null and (.systemMessage | type == "string")'
   st_expect_true "still places the marker even with no usage record" test -f "$handover_ready"
-  rein_st_write_usage "$usage" sess-stop 25
+  rein_st_write_usage "$usage" sess-stop 250000
   rm -f "$handover_ready" "$wait_latch"
   jq -nc --arg s "$REIN_SNOOZE_SCHEMA" \
     --arg until "$(TZ=UTC date -u -r "$(($(rein_now_epoch) + 900))" +%Y-%m-%dT%H:%M:%SZ)" \
@@ -4474,7 +4591,7 @@ DATESHIM
   # the trigger point** with everything else held as in the case above, so only the comparison's
   # position can account for the difference.
   printf '%s\n' "1" >"$hook_state/sess-stop.watcher-missing"
-  rein_st_write_usage "$usage" sess-stop 5
+  rein_st_write_usage "$usage" sess-stop 50000
   log_before="$(st_log_lines "$hook_log")"
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl")"
   if st_expect_json "blocks below the trigger point too, if no watcher is around" '.decision == "block"'; then
@@ -4495,7 +4612,7 @@ DATESHIM
   st_expect_true "an unsubmitted below-threshold turn consumes no generation latch" \
     test ! -e "$hook_state/stop-latch.g1"
   rein_st_write_marker "$marker" "sess-stop" "$(rein_iso_now)" "$tmp/handoff.md" "$proj"
-  rein_st_write_usage "$usage" sess-stop 25
+  rein_st_write_usage "$usage" sess-stop 250000
 
   # There are two channels that block a stop. **The structurally identical second one** must
   # also write in the same order (consume the marker -> output -> record layer) -- fixing only
@@ -5100,7 +5217,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   chmod +x "$sess_start_bin/rein"
   sess_start_path_bare="$(rein_st_path_without_cmd rein)"
 
-  rein_st_write_usage "$usage" sess-start 12
+  rein_st_write_usage "$usage" sess-start 120000
   ST_ENV=("${ST_ENV_MANAGED[@]}" "PATH=$sess_start_bin:$sess_start_path_bare")
   st_hook session-start "$(rein_st_hook_payload sess-start "$proj" "$transcripts/sess-start.jsonl")"
   if st_expect_status "SessionStart exits 0" 0; then
@@ -5231,7 +5348,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # (if the location also fell back to a default, the "state missing" injection would mix in and
   # obscure what's actually being measured).
   ST_ENV=("${ST_ENV_MANAGED[@]}" "REIN_USAGE_STATE_DIR=$usage")
-  rein_st_write_usage "$usage" sess-unallowed 12
+  rein_st_write_usage "$usage" sess-unallowed 120000
   printf '# changing the content drops the approval (approval is checked by a content hash)\nthreshold_notice=10\nthreshold_handover=20\nnotice_cooldown_sec=120\nusage_stale_sec=180\nusage_state_dir=%s\n' \
     "$usage" >"$records/config"
   st_hook post-tool-batch "$(rein_st_hook_payload sess-unallowed "$proj" "$transcripts/sess-unallowed.jsonl")"
@@ -5253,7 +5370,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # rings every time for the very person who made that decision).
   rein_config_decision_record deny "$records/config" ||
     st_fail "can deny the test fixture" "$REIN_PROJECT_ALLOW_ERROR"
-  rein_st_write_usage "$usage" sess-denied 12
+  rein_st_write_usage "$usage" sess-denied 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-denied "$proj" "$transcripts/sess-denied.jsonl")"
   if st_expect_status "a denied config never breaks the session either" 0; then
     st_expect_silent "a denied config rings nothing at all"
@@ -5299,7 +5416,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   st_allow_records_config
   REIN_CONFIG_USER_FILE="$tmp/user-config"
   rein_st_write_pointer "$records2/$REIN_POINTER_BASENAME" "sess-root" "current" "$proj" 1
-  rein_st_write_usage "$usage" sess-root 25
+  rein_st_write_usage "$usage" sess-root 250000
   rm -f "$hook_state/stop-latch.g1"
   ST_ENV=("${ST_ENV_BASE[@]}"
     "${REIN_MANAGED_ENV_NAME}=1"
@@ -5334,7 +5451,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # Without checking this, an implementation where only one side is correctly separated (with
   # the other writing to both) would pass.
   ST_ENV=("${ST_ENV_MANAGED[@]}")
-  rein_st_write_usage "$usage" sess-stop 25
+  rein_st_write_usage "$usage" sess-stop 250000
   before="$(st_log_lines "$hook_log")"
   before2="$(st_log_lines "$hook_log2")"
   st_hook stop "$(rein_st_hook_payload sess-stop "$proj" "$transcripts/sess-stop.jsonl" '{"background_tasks":[]}')"
@@ -5367,7 +5484,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
     st_fail "the default-resolution lineage fixture can hold a lineage token" "$REIN_RUNTIME_ERROR"
   runtime3_key="$REIN_MARKER_KEY_FILE"
   rein_st_write_pointer "$records3/$REIN_POINTER_BASENAME" "sess-root3" "current" "$proj" 1
-  rein_st_write_usage "$usage" sess-root3 25
+  rein_st_write_usage "$usage" sess-root3 250000
   ST_ENV=("${ST_ENV_BASE[@]}"
     "${REIN_MANAGED_ENV_NAME}=1"
     "${REIN_MANAGED_CWD_ENV_NAME}=$proj"
@@ -5416,7 +5533,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # Once the cap is exceeded, rotates exactly one generation (never grows unbounded).
   before="$(st_log_lines "$fire_log")"
   head -c "$REIN_HOOK_FIRE_LOG_MAX_BYTES" /dev/zero | tr '\0' 'x' >>"$fire_log"
-  rein_st_write_usage "$usage" sess-rot 12
+  rein_st_write_usage "$usage" sess-rot 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-rot "$proj" "$transcripts/sess-rot.jsonl")"
   st_expect_true "rotates once the cap is exceeded" test -f "${fire_log}.1"
   st_expect_true "the log after rotation holds only the new line" test "$(st_log_lines "$fire_log")" -le 2
@@ -5428,7 +5545,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   head -c "$REIN_HOOK_FIRE_LOG_MAX_BYTES" /dev/zero | tr '\0' 'x' >>"$fire_log"
   mkdir -p "${fire_log}.lock"
   printf '%s\n' 999999 >"${fire_log}.lock/pid"
-  rein_st_write_usage "$usage" sess-rot2 12
+  rein_st_write_usage "$usage" sess-rot2 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-rot2 "$proj" "$transcripts/sess-rot2.jsonl")"
   st_expect_true "reclaims a rotation lock whose owner is gone" test -f "${fire_log}.1"
   st_expect_true "leaves no trace of the reclaimed lock" test ! -e "${fire_log}.lock"
@@ -5439,7 +5556,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   head -c "$REIN_HOOK_FIRE_LOG_MAX_BYTES" /dev/zero | tr '\0' 'x' >>"$fire_log"
   mkdir -p "${fire_log}.lock"
   printf '%s\n' "$$" >"${fire_log}.lock/pid"
-  rein_st_write_usage "$usage" sess-rot3 12
+  rein_st_write_usage "$usage" sess-rot3 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-rot3 "$proj" "$transcripts/sess-rot3.jsonl")"
   st_expect_true "never seizes a lock with a live owner" test ! -e "${fire_log}.1"
   rm -rf "${fire_log}.lock"
@@ -5461,7 +5578,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # would let some other write ahead of this line fail first, obscuring the cause).
   rm -f "$fire_log"
   mkdir -p "$fire_log"
-  rein_st_write_usage "$usage" sess-unwritable 12
+  rein_st_write_usage "$usage" sess-unwritable 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-unwritable "$proj" "$transcripts/sess-unwritable.jsonl")"
   st_expect_status "the hook never fails just because the log cannot be written" 0
   st_expect_err_contains "surfaces that the log cannot be written" "cannot write to the fire log"
@@ -5470,7 +5587,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   : >"$fire_log"
   # The counterpart on the "let it through" side (a writable location emits not a single line) --
   # tells this apart from a check that "always emits" regardless.
-  rein_st_write_usage "$usage" sess-writable 12
+  rein_st_write_usage "$usage" sess-writable 120000
   st_hook post-tool-batch "$(rein_st_hook_payload sess-writable "$proj" "$transcripts/sess-writable.jsonl")"
   st_expect_true "a writable location never surfaces this line" \
     test "$(printf '%s' "$ST_ERR" | grep -c 'cannot write to the fire log')" = "0"
@@ -5481,7 +5598,7 @@ wait, don't hand over yet" '{prompt: $p}')")"
   # left behind (a path that sneaks in a use of mktemp would create a temp file on every single
   # tool call).
   mkdir -p "$tmp/tmpdir-probe"
-  rein_st_write_usage "$usage" sess-quiet 5
+  rein_st_write_usage "$usage" sess-quiet 50000
   ST_ENV+=("TMPDIR=$tmp/tmpdir-probe")
   st_hook post-tool-batch "$(rein_st_hook_payload sess-quiet "$proj" "$transcripts/sess-quiet.jsonl")"
   st_expect_silent "a no-op pass is quiet"

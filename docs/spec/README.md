@@ -32,7 +32,7 @@ The entry point is **handover contract design**; the rest are per-topic specific
 | The watcher's selftest | `scripts/lib/watcher/selftest/` | The body of `rein-watcher.sh --selftest` (one file per section, plus shared helpers) |
 | The attach loop | `scripts/rein-seat.sh` | Watches the current pointer and re-points `claude attach`, following a handover with zero action from the user |
 | The handover request's writer | `scripts/rein-request.sh` | Lets the session issuing a handover request place the handover-request marker atomically |
-| The shared library | `scripts/lib/rein-common.sh` | The contract's filenames, timestamps, notifications, logging, session liveness judgment |
+| The shared library | `scripts/lib/rein-common.sh` | The contract's filenames, timestamps, notifications, logging, session liveness judgment, and the usage record's readability condition and usage figure (one `jq` definition the hooks, the writer, and `doctor` all use) |
 | The selftest fixtures | `scripts/lib/rein-selftest-fixtures.sh` | Generating the fake `claude` / fake `osascript` shims |
 | The selftest section entry point | `scripts/lib/rein-selftest-sections.sh` | Reads the section table, and interprets `--selftest [section name ...]` and `--selftest --list` |
 | Gates | `scripts/check.sh` | Runs every gate in one pass (the list, and the entry point for running just one, live in [Development conventions](development.md)) |
@@ -41,7 +41,7 @@ The entry point is **handover contract design**; the rest are per-topic specific
 | The hooks registry | `hooks/hooks.json` | Registers usage monitoring (`PostToolBatch`), wiring into natural breaks (`Stop`), a liveness check (`SessionStart`), and cancelling a handover (`UserPromptSubmit`) |
 | The hooks launcher | `hooks/rein-hook-launcher.sh` | The third-step entry point that sits on the plugin side (launches the real runner as a child and just folds its exit code back) |
 | The hooks runner | `scripts/rein-hook.sh` | The hooks implementation (injecting advisories, blocking a stop, the liveness check) |
-| The usage writer | `scripts/rein-statusline.sh` | Registered as the `statusLine` in the user's own settings; drops the session's usage percentage into the state file (where handover starts) |
+| The usage writer | `scripts/rein-statusline.sh` | Registered as the `statusLine` in the user's own settings; writes the session's `context_window` into the state file, from which the hooks compute usage against the model's context window (where handover starts) |
 | The handover-request skill | `skills/request/SKILL.md` | `/rein:request` -- instructions for a session issuing a handover request, to run `rein request` |
 | The handoff skill | `skills/handoff/SKILL.md` | `/rein:handoff` -- instructions for **deciding where the handoff document lives**, and how much to read and write (it holds no format for the content itself) |
 | The locate skill | `skills/locate/SKILL.md` | `/rein:locate` -- how a session finds its own usage record and the `rein` command on PATH (SessionStart prints neither) |

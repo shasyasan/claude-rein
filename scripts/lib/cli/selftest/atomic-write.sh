@@ -289,7 +289,7 @@ st_statusline_run() {
   local sid="$1" payload
   payload="$(jq -nc --arg sid "$sid" --arg cwd "$ST_SL_DIR/proj" \
     '{session_id: $sid, cwd: $cwd, model: {display_name: "probe"},
-      context_window: {used_percentage: 42, total_tokens: 100}}')"
+      context_window: {total_input_tokens: 420000, context_window_size: 1000000, used_percentage: 42}}')"
   ST_SL_OUT="$(printf '%s' "$payload" | env \
     "HOME=$ST_SL_DIR/home" \
     "XDG_CONFIG_HOME=$ST_SL_DIR/home/.config" \
@@ -314,10 +314,10 @@ st_statusline_dest_cases() {
   fi
   st_expect_true "the usage record survives as a regular file" \
     test -f "$ST_SL_DIR/usage/sess-plain.json"
-  if [ "$(jq -r '.context_window.used_percentage' "$ST_SL_DIR/usage/sess-plain.json" 2>/dev/null)" = "42" ]; then
+  if [ "$(jq -r '.context_window | "\(.total_input_tokens) \(.context_window_size)"' "$ST_SL_DIR/usage/sess-plain.json" 2>/dev/null)" = "420000 1000000" ]; then
     st_ok
   else
-    st_fail "the usage record carries the used percentage" "$(cat "$ST_SL_DIR/usage/sess-plain.json" 2>&1)"
+    st_fail "the usage record carries the fields the reader computes from" "$(cat "$ST_SL_DIR/usage/sess-plain.json" 2>&1)"
   fi
 
   # Rejecting side: the destination is a directory. `mv`'s success isn't read as success.

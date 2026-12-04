@@ -93,7 +93,7 @@ DOCTOR_USAGE_ERROR=""
 DOCTOR_USAGE_FILE=""
 DOCTOR_USAGE_AGE=""
 doctor_usage_state_format() {
-  local dir="$1" stale_sec="$2" file mtime newest="" newest_mtime="" pct at epoch
+  local dir="$1" stale_sec="$2" file mtime newest="" newest_mtime="" field reject at epoch
   DOCTOR_USAGE_ERROR=""
   DOCTOR_USAGE_FILE=""
   DOCTOR_USAGE_AGE=""
@@ -114,20 +114,42 @@ doctor_usage_state_format() {
     printf -v DOCTOR_USAGE_ERROR 'the usage record cannot be interpreted as JSON: %s' "$newest"
     return 2
   fi
-  pct="$(jq -r '.context_window.used_percentage // empty' "$newest" 2>/dev/null)"
-  if [ -z "$pct" ]; then
-    printf -v DOCTOR_USAGE_ERROR 'the usage record has no context_window.used_percentage (the writer is not writing to the contract): %s' "$newest"
+  # The two fields the reader computes its figure from (total_input_tokens as a percentage of
+  # context_window_size), judged through REIN_USAGE_JQ_DEFS (lib/rein-common.sh) -- the same
+  # definition the writer and the hook read records through, so doctor never calls a record
+  # readable that the hook rejects (or the other way round). The reader reads them as numbers,
+  # so a string-typed record or a window size of 0 would stay unreadable while "doctor is all
+  # green but nothing hands over".
+  for field in total_input_tokens context_window_size; do
+    if ! reject="$(jq -r --arg f "$field" \
+      "$REIN_USAGE_JQ_DEFS"'(try .context_window catch null) | rein_usage_field_reject($f)' \
+      "$newest" 2>&1)"; then
+      printf -v DOCTOR_USAGE_ERROR 'cannot judge context_window.%s in the usage record (jq: %s): %s' "$field" "$reject" "$newest"
+      return 2
+    fi
+    case "$reject" in
+      '') continue ;;
+      no-*)
+        printf -v DOCTOR_USAGE_ERROR 'the usage record has no context_window.%s (the writer is not writing to the contract): %s' "$field" "$newest"
+        ;;
+      *-type:*)
+        printf -v DOCTOR_USAGE_ERROR '%s in the usage record is not numeric (type %s, value %s; the reader reads it as a number, so it cannot be read): %s' \
+          "$field" "${reject#*-type:}" "$(jq -c --arg f "$field" '.context_window[$f]' "$newest" 2>/dev/null)" "$newest"
+        ;;
+      *-nonfinite)
+        printf -v DOCTOR_USAGE_ERROR '%s in the usage record is not a finite number (NaN or infinite; the reader reads it as a number, so it cannot be read): %s' \
+          "$field" "$newest"
+        ;;
+      *-range:*)
+        printf -v DOCTOR_USAGE_ERROR '%s in the usage record is out of range (value %s; total_input_tokens must be 0 or more and context_window_size above 0, so the reader cannot read it): %s' \
+          "$field" "${reject#*-range:}" "$newest"
+        ;;
+      *)
+        printf -v DOCTOR_USAGE_ERROR 'context_window.%s in the usage record was rejected with an unknown reason (%s): %s' "$field" "$reject" "$newest"
+        ;;
+    esac
     return 2
-  fi
-  # **Checks the type too** (`jq -r` prints the string `"20"` the same as `20`, so a
-  # digit-shape check alone lets a type mismatch through unnoticed). The reader folds the
-  # value as a number, so a string-typed record would stay unreadable while "doctor is all
-  # green but nothing hands over" -- turning the spec (numeric) directly into a check.
-  if ! jq -e '(.context_window.used_percentage | type) == "number"' "$newest" >/dev/null 2>&1; then
-    printf -v DOCTOR_USAGE_ERROR 'used_percentage in the usage record is not numeric (type %s, value %s; the reader folds it as a number, so it cannot be read): %s' \
-      "$(jq -r '.context_window.used_percentage | type' "$newest" 2>/dev/null)" "$pct" "$newest"
-    return 2
-  fi
+  done
   at="$(jq -r '.at // empty' "$newest" 2>/dev/null)"
   if [ -z "$at" ]; then
     printf -v DOCTOR_USAGE_ERROR 'the usage record has no at (freshness cannot be determined): %s' "$newest"
@@ -496,7 +518,7 @@ doctor_statusline_smoke() {
   local dir payload out rc state reason
   DOCTOR_STATUSLINE_SMOKE_ERROR=""
   payload="$(jq -nc --arg sid "$sid" --arg cwd "$TARGET_CWD" \
-    '{session_id: $sid, cwd: $cwd, context_window: {used_percentage: 1}}')" || {
+    '{session_id: $sid, cwd: $cwd, context_window: {total_input_tokens: 10000, context_window_size: 1000000}}')" || {
     DOCTOR_STATUSLINE_SMOKE_ERROR="cannot build the payload to try the usage writer with (jq is not usable)"
     return 1
   }
@@ -521,9 +543,10 @@ doctor_statusline_smoke() {
     printf -v DOCTOR_STATUSLINE_SMOKE_ERROR \
       'the registered bundled usage writer never places a record (only the display shows up while the record is dropped -- to a reader this is the same as no writer being present. last output: %s): %s' \
       "$reason" "$writer"
-  elif ! jq -e '(.context_window.used_percentage | type) == "number"' "$state" >/dev/null 2>&1; then
+  elif ! jq -e "$REIN_USAGE_JQ_DEFS"'((try .context_window catch null) | rein_usage_reject) == ""' \
+    "$state" >/dev/null 2>&1; then
     printf -v DOCTOR_STATUSLINE_SMOKE_ERROR \
-      'the registered bundled usage writer does not write a record matching the contract (the reader folds used_percentage as a number, so it cannot be read): %s' \
+      'the registered bundled usage writer does not write a record matching the contract (the reader reads total_input_tokens and context_window_size as numbers, so it cannot be read): %s' \
       "$writer"
   fi
   rm -rf "$dir"
