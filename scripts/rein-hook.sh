@@ -3654,6 +3654,8 @@ EOF
   # indistinguishable from "all quiet."
   st_hook post-tool-batch "$(rein_st_hook_payload sess-missing "$proj" "$transcripts/sess-missing.jsonl")"
   st_expect_contains "reports missing state" "Monitoring is not working"
+  st_expect_true "the fire log records the missing state as its reason" \
+    test "$(tail -n 1 "$fire_log" | jq -r '.reason')" = "state-missing"
   # Each anomaly report is an instruction to act, not only a report: what to check and repair,
   # where to go when it can't be repaired, and which file it is about. A wording that slides
   # back to "please check the cause" fails here (missing, corrupt, and undelivered alike).
